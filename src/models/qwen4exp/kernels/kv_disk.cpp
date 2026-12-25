@@ -211,7 +211,7 @@ void KvDiskBacking::release() {
 }
 
 void KvDiskBacking::publish_flushed(int layer, int64_t blocks) {
-    layers_[(size_t) layer].flushed_blocks = blocks;
+    std::atomic_ref<int64_t>(layers_[(size_t) layer].flushed_blocks).store(blocks, std::memory_order_release);
     if (h_flushed_blocks_ != nullptr) {
         std::atomic_ref<int64_t>(h_flushed_blocks_[layer]).store(blocks, std::memory_order_release);
     }
@@ -259,20 +259,21 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
         err = "kv_disk: unregistered layer in flush_committed";
         return false;
     }
-    if (upto_blocks <= L.flushed_blocks) return true;
+    const int64_t flushed0 = std::atomic_ref<const int64_t>(L.flushed_blocks).load(std::memory_order_acquire);
+    if (upto_blocks <= flushed0) return true;
     if (upto_blocks > max_blocks_) {
         err = "kv_disk: upto_blocks exceeds max_blocks";
         latch_error(err);
         return false;
     }
-    const int64_t pending = upto_blocks - L.flushed_blocks;
+    const int64_t pending = upto_blocks - flushed0;
     if (pending > ring_blocks_) {
         err = "kv_disk: un-flushed ring blocks wrapped before flush";
         latch_error(err);
         return false;
     }
 
-    int64_t cur = L.flushed_blocks;
+    int64_t cur = flushed0;
     while (cur < upto_blocks) {
         const int64_t n = std::min<int64_t>(kFlushBatchBlocks, upto_blocks - cur);
         for (int64_t i = 0; i < n; ++i) {
@@ -307,7 +308,9 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
 bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err, int64_t min_batch) {
     for (int l = 0; l < n_layers_; ++l) {
         if (!layers_[(size_t) l].registered) continue;
-        if (upto_blocks - layers_[(size_t) l].flushed_blocks < min_batch) continue;
+        const int64_t flushed =
+            std::atomic_ref<const int64_t>(layers_[(size_t) l].flushed_blocks).load(std::memory_order_acquire);
+        if (upto_blocks - flushed < min_batch) continue;
         if (!flush_committed(l, upto_blocks, err)) return false;
     }
     return true;
@@ -379,7 +382,8 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
     }
 
     const KvDiskDev dev = dev_for_layer(layer);
-    const int64_t disk_end = std::min(n_blocks, L.flushed_blocks);
+    const int64_t disk_end =
+        std::min(n_blocks, std::atomic_ref<const int64_t>(L.flushed_blocks).load(std::memory_order_acquire));
     int64_t off = 0;
     while (off < disk_end) {
         const int64_t n = std::min<int64_t>(staging_blocks_, disk_end - off);
@@ -473,7 +477,8 @@ bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rew
     const bool partial = (pos % page_size) != 0;
     for (int l = 0; l < n_layers_; ++l) {
         LayerState& L = layers_[(size_t) l];
-        if (!L.registered || blk >= L.flushed_blocks) continue;
+        const int64_t flushed = std::atomic_ref<const int64_t>(L.flushed_blocks).load(std::memory_order_acquire);
+        if (!L.registered || blk >= flushed) continue;
         rewound = true;
         if (partial) {
             if (!file_.read_all(file_offset(l, blk), h_io_buf_, (uint32_t) kKvDiskPageBytes, err)) {
@@ -514,8 +519,11 @@ void KvDiskBacking::reset_state() {
 }
 
 void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
-    if (layer >= 0 && layer < (int) layers_.size())
-        publish_flushed(layer, std::min(layers_[(size_t) layer].flushed_blocks, std::max<int64_t>(0, new_blocks)));
+    if (layer >= 0 && layer < (int) layers_.size()) {
+        const int64_t flushed =
+            std::atomic_ref<const int64_t>(layers_[(size_t) layer].flushed_blocks).load(std::memory_order_acquire);
+        publish_flushed(layer, std::min(flushed, std::max<int64_t>(0, new_blocks)));
+    }
 }
 
 KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
@@ -537,7 +545,7 @@ KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
 
 int64_t KvDiskBacking::flushed_blocks(int layer) const {
     if (layer < 0 || layer >= (int) layers_.size()) return 0;
-    return layers_[(size_t) layer].flushed_blocks;
+    return std::atomic_ref<const int64_t>(layers_[(size_t) layer].flushed_blocks).load(std::memory_order_acquire);
 }
 
 bool KvDiskBacking::has_error() const {
@@ -650,7 +658,9 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
     while (completed < count) {
         while (read_ok && next_submit < count && (next_submit - completed) < kMaxReadInFlight) {
             const int32_t blk = h_miss_blocks_[next_submit];
-            if (blk < 0 || (int64_t) blk >= L.flushed_blocks) {
+            const int64_t flushed =
+                std::atomic_ref<const int64_t>(L.flushed_blocks).load(std::memory_order_acquire);
+            if (blk < 0 || (int64_t) blk >= flushed) {
                 read_ok = false;
                 first_err = "kv_disk: read requested for out-of-range or un-flushed block " + std::to_string(blk);
                 break;

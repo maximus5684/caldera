@@ -12,6 +12,7 @@
 #include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
@@ -391,14 +392,24 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
 
 namespace {
 
-__device__ __forceinline__ unsigned long long disk_gtimer_ns() {
+__device__ __forceinline__ unsigned long long disk_gtimer_ticks() {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    // RDNA4 wall_clock64() ticks at 100 MHz (10 ns/tick).
-    return (unsigned long long) wall_clock64() * 10ull;
+    return (unsigned long long) wall_clock64();
 #else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
+}
+
+__device__ __forceinline__ unsigned long long disk_elapsed_ns(unsigned long long t0, unsigned long long wall_clock_khz) {
+    const unsigned long long dt = disk_gtimer_ticks() - t0;
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    const unsigned long long khz = wall_clock_khz > 0 ? wall_clock_khz : 100000ull;
+    return (dt / khz) * 1000000ull + ((dt % khz) * 1000000ull) / khz;
+#else
+    (void) wall_clock_khz;
+    return dt;
 #endif
 }
 
@@ -560,7 +571,7 @@ __global__ void disk_copy_ring_kernel(KvStreamMap m, QsaAttnPools slots, KvHostP
 }
 
 __global__ void disk_wait_kernel(KvStreamMap m, KvDiskDoorbell* doorbell, unsigned long long* abort_word,
-                                 unsigned long long timeout_ns) {
+                                 unsigned long long timeout_ns, unsigned long long wall_clock_khz) {
     if (m.ctl[2] <= 0 && m.ctl[3] == 0) return;
     if (disk_ld_sys_u32(&doorbell->failed) != 0) {
         if (abort_word != nullptr) {
@@ -572,7 +583,7 @@ __global__ void disk_wait_kernel(KvStreamMap m, KvDiskDoorbell* doorbell, unsign
     const uint64_t target = disk_ld_sys_u64(&doorbell->active_seq);
     if (target == 0) return;
 
-    const unsigned long long t0 = disk_gtimer_ns();
+    const unsigned long long t0 = disk_gtimer_ticks();
     while (disk_ld_sys_u64(&doorbell->done_seq) < target) {
         if (disk_ld_sys_u32(&doorbell->failed) != 0) {
             if (abort_word != nullptr) {
@@ -581,7 +592,7 @@ __global__ void disk_wait_kernel(KvStreamMap m, KvDiskDoorbell* doorbell, unsign
             }
             return;
         }
-        const unsigned long long elapsed = disk_gtimer_ns() - t0;
+        const unsigned long long elapsed = disk_elapsed_ns(t0, wall_clock_khz);
         if (elapsed >= kWaitPollNs &&
             wait_give_up(abort_word, elapsed, timeout_ns, wait_abort_code_of(kWaitHostRelease, 0, __LINE__, 0))) {
             disk_st_sys_u32(&doorbell->failed, 1);
@@ -677,7 +688,39 @@ void kv_stream_resolve_disk(KvStreamMap m, const QsaAttnPools& slots, const KvHo
     check("disk prepare");
     disk_copy_ring_kernel<<<96, 128, 0, cs>>>(m, slots, host, disk);
     check("disk copy ring");
-    disk_wait_kernel<<<1, 1, 0, cs>>>(m, disk.doorbell, abort_word, (unsigned long long) kKvDiskWaitTimeoutNs);
+    unsigned long long wall_clock_khz = 100000ull;
+#if defined(BASALT_BACKEND_HIP)
+    {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            static std::atomic<int> s_khz[64];
+            if (dev >= 0 && dev < 64) {
+                const int cached = s_khz[dev].load(std::memory_order_relaxed);
+                if (cached > 0) {
+                    wall_clock_khz = (unsigned long long) cached;
+                } else {
+                    int khz = 0;
+                    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) == hipSuccess && khz > 0) {
+                        wall_clock_khz = (unsigned long long) khz;
+                        s_khz[dev].store(khz, std::memory_order_relaxed);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            } else {
+                int khz = 0;
+                if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) == hipSuccess && khz > 0) {
+                    wall_clock_khz = (unsigned long long) khz;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
+    disk_wait_kernel<<<1, 1, 0, cs>>>(m, disk.doorbell, abort_word, (unsigned long long) kKvDiskWaitTimeoutNs, wall_clock_khz);
     check("disk wait");
     disk_copy_staging_kernel<<<96, 128, 0, cs>>>(m, slots, disk);
     check("disk copy staging");
