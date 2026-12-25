@@ -628,7 +628,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
     mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
-    mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+    mx::Product up;   // W4A8: MXFP4 expert weights and MXFP8 activation planes
     up.blobs = up_blobs;
     up.w_rows = F;
     up.w_cols = LT;
@@ -640,6 +640,8 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.blocks = mx::max_blocks_w4(max_pairs, NE);
     up.ids = b.tok;
     up.w_mxfp4 = true;
+    // Only this routed projection geometry opts in; the down product inherits the choice.
+    up.prefer_w4_wmma = LT == 768 && F == 4096;
     up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
     up.relu2_rows = max_pairs;
     up.relu2_cap = g.clamp;
