@@ -30,6 +30,48 @@
 namespace {
 uint64_t gib(double g) { return (uint64_t) (g * 1073741824.0); }
 
+#if defined(__linux__)
+int cgroup_vram_cases() {
+    using basalt::platform::cgroup_vram_available;
+    namespace fs = std::filesystem;
+    auto name = (fs::temp_directory_path() / "basalt-dmem-test-XXXXXX").string();
+    if (!mkdtemp(name.data())) return 1;
+    const fs::path root(name), parent = root / "parent", child = parent / "child", groups = root / "self.cgroup";
+    fs::create_directories(child);
+    const std::string key = "drm/0000:0b:00.0/vram ";
+    const std::string other = "drm/0000:03:00.0/vram ";
+    auto put = [](const fs::path& f, const std::string& contents) {
+        std::ofstream(f) << contents;
+    };
+    int failures = 0;
+    auto check = [&](const char* label, std::optional<uint64_t> expected) {
+        const bool ok = cgroup_vram_available("0000:0B:00.0", groups.string(), root.string()) == expected;
+        std::printf("dmem %-50s %s\n", label, ok ? "ok" : "FAIL");
+        failures += !ok;
+    };
+    put(groups, "0::/parent/child\n");
+    check("missing controller means no result", std::nullopt);
+    put(root / "dmem.max", key + "max\n");
+    put(parent / "dmem.max", key + "1000\n");
+    put(parent / "dmem.current", key + "800\n");
+    put(child / "dmem.max", other + "0\n" + key + "800\n");
+    put(child / "dmem.current", other + "0\n" + key + "400\n");
+    check("tightest ancestor; unrelated PCI region ignored", 200);
+    put(child / "dmem.current", key + "810\n");
+    check("over-limit does not wrap", 0);
+    put(child / "dmem.current", key + "100junk\n");
+    check("malformed child leaves known ancestor", 200);
+    put(groups, "0::/\n");
+    put(root / "dmem.max", key + "320\n");
+    put(root / "dmem.current", key + "80\n");
+    check("private namespace reads its root", 240);
+    put(groups, "2:memory:/parent/child\n");
+    check("legacy cgroup ignored", std::nullopt);
+    fs::remove_all(root);
+    return failures != 0;
+}
+#endif
+
 // The file tier's unbuffered choice (true = the file cache keeps its reads, so they stay buffered)
 int file_cache_keeps_cases() {
     using basalt::platform::file_cache_keeps;
@@ -1001,6 +1043,9 @@ int working_set_ledger_cases() {
 }  // namespace
 
 int main() {
+#if defined(__linux__)
+    if (cgroup_vram_cases() != 0) return 1;
+#endif
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |

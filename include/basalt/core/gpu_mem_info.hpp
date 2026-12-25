@@ -70,6 +70,7 @@ inline size_t integrated_free_bytes(size_t runtime_free, size_t total, uint64_t 
 ///
 /// An integrated GPU with a carve-out of its own, which the OS does not see, has its size in NVML: cudaMemGetInfo adds
 /// a shared segment of the OS's RAM to it and leaves out what the virtual memory API maps, so each figure is at most NVML's.
+/// On Linux HIP, a discrete GPU's device-memory cgroup can further limit its usable free bytes; total stays physical.
 inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
     const cudaError_t e = cudaMemGetInfo(free_bytes, total_bytes);
     if (e != cudaSuccess) return e;
@@ -80,6 +81,18 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
                 *free_bytes = std::min(nvml_free, *total_bytes);
             }
         }
+#if defined(BASALT_BACKEND_HIP)
+        if (!basalt::platform::cgroup_root().empty()) {
+            int d = 0;
+            char pci[32] = {};
+            if (cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetPCIBusId(pci, (int) sizeof pci, d) == cudaSuccess) {
+                if (const auto available = basalt::platform::cgroup_vram_available(pci))
+                    *free_bytes = (size_t) std::min<uint64_t>(*free_bytes, *available);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+#endif
         return e;
     }
     size_t own_free = 0, own_total = 0;
