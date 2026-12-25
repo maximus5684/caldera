@@ -165,6 +165,12 @@ class PreTokenizer(unittest.TestCase):
         for text in CORPUS:
             self.assertEqual(glm4._split(text), glm5._split(text), text[:20])
 
+    def test_mistral5_and_tekken_split_digits_from_the_right(self):
+        for pre in ("mistral5", "tekken"):
+            tokens = list(T.BYTE_TO_UNICODE.values()) + ["026", "123", "456"]
+            tk = T.Tokenizer(tokens, [], pre=pre)
+            self.assertEqual(tk.encode("2026-123456"), [tk.ids[s] for s in ("2", "026", "-", "123", "456")])
+
     def test_a_pack_names_the_pattern_it_split_with(self):
         tokens, merges, types = synthetic(CORPUS)
         md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,

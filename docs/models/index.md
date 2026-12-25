@@ -32,3 +32,9 @@ answers and what it does not is on its [page](glm-5-3-flash.md), in
 [Not measured](glm-5-3-flash.md#not-measured) - including its number in the [BF16 gate](../precision/quality.md) next to
 the engine measured against llama.cpp over the same IQ1_S bytes, and what its expert tier does to the
 reproducibility of any measurement in this table.
+
+[Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`mistral5`) supports
+text chat over HTTP. The server uses the Tekken v15 instruct format without needing a Jinja template in the pack.
+Set `reasoning_effort` to `low`, `high` (the default), or `max`; thinking cannot be disabled. This dialect does not
+support tools or media. The API adapters' existing system-message normalization still applies: send the system
+instruction first for Chat Completions, or in `system` for Anthropic Messages.

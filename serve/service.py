@@ -155,7 +155,8 @@ class Service:
             marks = {}
             for tag in self.dialect.marked_controls:
                 ids = self.tok.encode(tag, parse_special=True)
-                if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
+                # USER_DEFINED literals also match without parse_special; compare against explicitly plain text.
+                if len(ids) != 1 or ids == self.tok.encode(tag, plain=[(0, len(tag))]):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
                 marks[ids[0]] = self.dialect.control_mark(tag)
             self._marks = marks
