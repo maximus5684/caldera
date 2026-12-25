@@ -7,6 +7,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -17,6 +18,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
+#include <string_view>
 
 namespace basalt::program::cli {
 
@@ -115,7 +118,11 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         static const char* const kFlags[] = {
 #include "engine_flags.inc"
         };
-        for (const char* flag : kFlags) std::printf("%s\n", flag);
+        // The generated list finds legacy parsers. Registry-backed adapters need not spell the flag names in source.
+        std::set<std::string_view> flags;
+        for (const char* flag : kFlags) flags.emplace(flag);
+        for (const char* flag : model::built_flag_names()) flags.emplace(flag);
+        for (std::string_view flag : flags) std::puts(flag.data());
         return 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
