@@ -1051,6 +1051,7 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
     s_e4m3[tid + 128] = hip_e4m3_to_f32_alu((std::uint8_t) (tid + 128));
 #endif
     __shared__ float s_lo[kArr][16][20];
+    __shared__ std::uint16_t s_xn[kArr][kHipStreams][COLS];
     const int hl_st = tid >> 3;
     const int off_st = (tid & 7) << 1;
 #pragma unroll
@@ -1059,6 +1060,13 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
         const float2 v = reinterpret_cast<const float2*>(lo + (std::size_t) (t0 + ti) * kHipRank)[tid];
         s_lo[ti][hl_st][off_st + 0] = v.x;
         s_lo[ti][hl_st][off_st + 1] = v.y;
+    }
+    if constexpr (NT > 0) {
+        for (int idx = tid; idx < nt * kHipStreams * COLS; idx += 128) {
+            const int ti = idx >> 5;
+            const int rem = idx & 31;
+            s_xn[ti][rem >> 3][rem & 7] = xn[(std::size_t) (t0 + ti) * kHipTotal + (rem >> 3) * kHipWidth + d0 + (rem & 7)];
+        }
     }
     __syncthreads();
 
@@ -1100,7 +1108,7 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
             a = fmaf(wf[12], l3.x, a); a = fmaf(wf[13], l3.y, a); a = fmaf(wf[14], l3.z, a); a = fmaf(wf[15], l3.w, a);
             const float sum = hw16_sum(a);
             if (hl == 0) {
-                const float x = hip_bf16_to_f32(xn[(std::size_t) (t0 + ti) * kHipTotal + n]);
+                const float x = hip_bf16_to_f32(NT > 0 ? s_xn[ti][s][hw] : xn[(std::size_t) (t0 + ti) * kHipTotal + n]);
                 s_g[ti][s][hw] = x * hip_sigmoid(sum * scale);
             }
         }
