@@ -379,6 +379,9 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     if (!p.off) return true;
     if (failed(err)) return false;
     p.wake();
+    // A file lookup can refill a RAM slot whose pointer is still in the host table. Finish the previous window,
+    // learn its routes, and settle/refill the table before submitting a new user of those pointers.
+    if (p.tier->refills_ram_in_lookup() && !p.learn(err)) return false;
     return p.ready(stream, err, true);
 }
 
@@ -431,7 +434,7 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
 
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!p.off || p.tier->refills_ram_in_lookup()) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     if (std::string err; !p.learn(err)) p.fail(err);
     for (int l = 0; l < p.learn_layers; ++l)
@@ -466,6 +469,7 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
+    if (p.tier->refills_ram_in_lookup()) return p.learn(err) && p.ready(stream, err);
     return p.ready(stream, err) && p.learn(err);
 }
 

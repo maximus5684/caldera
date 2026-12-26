@@ -54,6 +54,8 @@ inline constexpr const char* kBackendName = "CUDA";
 #endif
 
 
+#include "basalt/gpu/host_alias.hpp"
+
 #define CUDART_VERSION 12000
 #ifndef CUDART_CB
 #define CUDART_CB
@@ -240,10 +242,18 @@ inline cudaError_t cudaFreeHost(void* ptr) {
     return hipHostFree(ptr);
 }
 inline cudaError_t cudaHostRegister(void* ptr, size_t size, unsigned int flags) {
-    return hipHostRegister(ptr, size, flags);
+    const hipError_t e = hipHostRegister(ptr, size, flags);
+#if BASALT_PLATFORM_WINDOWS && defined(BASALT_BACKEND_HIP)
+    if (e == hipSuccess) basalt::gpu::HostAlias::get().added(ptr, size);
+#endif
+    return e;
 }
 inline cudaError_t cudaHostUnregister(void* ptr) {
-    return hipHostUnregister(ptr);
+    const hipError_t e = hipHostUnregister(ptr);
+#if BASALT_PLATFORM_WINDOWS && defined(BASALT_BACKEND_HIP)
+    if (e == hipSuccess) basalt::gpu::HostAlias::get().removed(ptr);
+#endif
+    return e;
 }
 inline cudaError_t cudaHostGetDevicePointer(void** pDevice, void* pHost, unsigned int flags) {
     return hipHostGetDevicePointer(pDevice, pHost, flags);
@@ -257,11 +267,28 @@ inline cudaError_t cudaPointerGetAttributes(cudaPointerAttributes* attributes, c
 }
 
 // ---- Memory transfers & memset ------------------------------------------------------------------
+#if BASALT_PLATFORM_WINDOWS && defined(BASALT_BACKEND_HIP)
+// Host memory whose address HIP mistakes for registered RAM (gpu/host_alias.hpp) is copied via a pinned buffer.
+inline bool host_alias_reroute(const void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
+    return count > 0 && (kind == hipMemcpyHostToDevice || kind == hipMemcpyDeviceToHost) &&
+           basalt::gpu::HostAlias::get().reroute(kind == hipMemcpyHostToDevice ? src : dst, count);
+}
+#endif
 inline cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
+#if BASALT_PLATFORM_WINDOWS && defined(BASALT_BACKEND_HIP)
+    if (host_alias_reroute(dst, src, count, kind)) {
+        return basalt::gpu::HostAlias::get().copy(dst, src, count, kind, nullptr);
+    }
+#endif
     return hipMemcpy(dst, src, count, kind);
 }
 inline cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpyKind kind,
                                    cudaStream_t stream = nullptr) {
+#if BASALT_PLATFORM_WINDOWS && defined(BASALT_BACKEND_HIP)
+    if (host_alias_reroute(dst, src, count, kind)) {
+        return basalt::gpu::HostAlias::get().copy(dst, src, count, kind, stream);
+    }
+#endif
     return hipMemcpyAsync(dst, src, count, kind, stream);
 }
 inline cudaError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,

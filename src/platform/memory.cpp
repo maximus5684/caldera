@@ -1765,4 +1765,22 @@ uint64_t system_page_size() {
 #endif
 }
 
+void* reserve_noaccess(void* addr, size_t bytes) {
+#if defined(_WIN32)
+    return VirtualAlloc(addr, bytes, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    (void) addr;
+    (void) bytes;
+    return nullptr;
+#endif
+}
+
+void release_noaccess(void* addr) {
+#if defined(_WIN32)
+    if (addr) VirtualFree(addr, 0, MEM_RELEASE);
+#else
+    (void) addr;
+#endif
+}
+
 }  // namespace basalt::platform

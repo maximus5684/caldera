@@ -11,6 +11,14 @@
 #include <string>
 #include <string_view>
 
+#ifndef BASALT_PLATFORM_WINDOWS
+#if defined(_WIN32)
+#define BASALT_PLATFORM_WINDOWS 1
+#else
+#define BASALT_PLATFORM_WINDOWS 0
+#endif
+#endif
+
 namespace basalt::platform {
 
 struct LockResult {
@@ -397,5 +405,11 @@ void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n);
 /// caller opted out of that cache - which already reads ahead around a sequential reader.  Bytes reached only
 /// through a descriptor are therefore warmed as they are read, not ahead of it.
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
+
+/// Reserves [addr, addr + bytes) as inaccessible virtual address space (MEM_RESERVE | PAGE_NOACCESS on Windows;
+/// returns nullptr elsewhere). Used on Windows HIP to keep host allocations off device-mapped host ranges.
+void* reserve_noaccess(void* addr, size_t bytes);
+/// Releases a virtual address reservation returned by reserve_noaccess (no-op on nullptr or non-Windows).
+void release_noaccess(void* addr);
 
 }  // namespace basalt::platform
