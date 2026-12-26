@@ -150,6 +150,9 @@ public:
     uint64_t prompt_room() const;
 
 private:
+    friend class PromptPath;
+    // Read a packed expert into caller-owned staging without refilling a tier slot.
+    bool read_prompt_expert(int layer, int expert, uint8_t* dst, size_t bytes) const;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);

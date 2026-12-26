@@ -2,7 +2,6 @@
 // of the experts off the card (prompt.hpp).
 #include "models/mistral5/prompt.hpp"
 
-#include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
@@ -13,11 +12,16 @@
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prefill_policy.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string_view>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -131,6 +135,10 @@ bool PromptPath::open_bounce(std::string& err) {
 }
 
 bool PromptPath::init(std::string& err) {
+    const char* trial = std::getenv("BASALT_TRIAL_MISTRAL5_GPU_PREFILL");
+    const auto& g = m_.geo();
+    bounded_enabled_ = trial && std::string_view(trial) == "1" && g.n_latent == 768 && g.n_ff_exp == 4096 &&
+                       g.n_moe > 0 && g.n_used > 0 && mx::w4_wmma_available();
     if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create the prompt's copy stream";
         return false;
@@ -175,7 +183,16 @@ uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), 
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
     const size_t n = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
-    if (n > left) return core::device_take(owned, bytes, ok);
+    if (n > left) {
+        void* p = nullptr;
+        allocation_error = cudaMalloc(&p, std::max<size_t>(bytes, 16));
+        if (allocation_error != cudaSuccess) {
+            ok = false;
+            return nullptr;
+        }
+        owned.push_back(p);
+        return p;
+    }
     // Carve from the end. The untouched prefix holds the shallowest displaced experts.
     left -= n;
     return base + left;
@@ -186,7 +203,7 @@ cudaError_t PromptPath::alloc_all() {
     const int64_t R = rows_, P = R * g.n_used;
     // When both fit in the loan, put work at the deep end. The first layers have many
     // copies there and we can read them before work starts. On a smaller loan take staging first.
-    const size_t bytes = staging_bytes();   // includes a zeroed page past the last blob
+    const size_t bytes = staging_bytes();
     const bool deep = stage_n_ > 0 && bufs_.left >= bytes + prompt_work_bytes(g, rows_, m_.context(), true);
     bool ok = true;
     if (stage_n_ > 0 && !deep) staging_ = (uint8_t*) bufs_.take(bytes, ok);
@@ -201,15 +218,13 @@ cudaError_t PromptPath::alloc_all() {
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
-    dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+    const size_t pointers = bounded_ ? (size_t) stage_n_ : (size_t) g.n_moe * g.n_expert;
+    up_ptrs_ = (unsigned long long*) a(pointers * sizeof(unsigned long long));
+    dn_ptrs_ = (unsigned long long*) a(pointers * sizeof(unsigned long long));
     blas_ws_ = a(kBlasWorkspace);
-    if (!ok) {
-        const cudaError_t status = cudaGetLastError();
-        return status == cudaSuccess ? hipErrorUnknown : status;
-    }
+    if (!ok) return bufs_.allocation_error;
     plan_rows_ = 0;
-    return staging_ ? cudaMemsetAsync(staging_, 0, bytes, copy_) : cudaSuccess;
+    return staging_ && !bounded_ ? cudaMemsetAsync(staging_, 0, bytes, copy_) : cudaSuccess;
 }
 
 void PromptPath::free_all() {
@@ -219,6 +234,10 @@ void PromptPath::free_all() {
     bufs_.owned.clear();
     bufs_.base = nullptr;
     bufs_.left = 0;
+    bufs_.allocation_error = cudaSuccess;
+    if (bounded_host_) cudaFreeHost(bounded_host_);
+    bounded_host_ = nullptr;
+    bounded_ = bounded_lent_ = false;
     staging_ = nullptr;
     stage_n_ = 0;
     *w_ = Work{};
@@ -226,6 +245,7 @@ void PromptPath::free_all() {
     pass_streams_.clear();
     pass_io_.clear();
     hold_ = false;
+    first_pending_ = false;
 }
 
 int PromptPath::pass_limit() const { return kPassChunks; }
@@ -233,6 +253,71 @@ int PromptPath::pass_limit() const { return kPassChunks; }
 void PromptPath::use(int s) {
     w_->streams = pass_streams_[(size_t) s];
     w_->io = pass_io_[(size_t) s];
+}
+
+bool PromptPath::begin_bounded(cudaStream_t st, bool& windows, std::string& err) {
+    if (bounded()) return true;
+    if (began_ && !end(st, err)) return false;
+    core::ExpertTier* tier = m_.tier();
+    // Settle the last decode window before locating experts: a pending RAM refill and decode
+    // learning must finish in their normal order, even if trial allocation later falls back.
+    if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
+        if (err.empty()) err = "the session stream failed before bounded prefill";
+        return false;
+    }
+    tier->settle();
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        err = "cannot query free memory for bounded prefill";
+        return false;
+    }
+    bounded_ = true;
+    stage_n_ = kBoundedPrefillExperts;
+    rows_ = kBoundedPrefillRows;
+    const auto fallback = [&] {
+        const bool lent = bounded_lent_;
+        free_all();
+        if (lent && !restore_tier(st, err)) return false;
+        basalt::log::warn("basalt mistral5", "no room for bounded prefill, reading in 64-row windows");
+        windows = true;
+        return true;
+    };
+    const auto& g = m_.geo();
+    const uint64_t savings = prompt_work_bytes(g, rows_, m_.context(), false) - prompt_work_bytes(g, rows_, m_.context(), true) +
+                             input_bytes(g, rows_, false) - input_bytes(g, rows_, true);
+    const uint64_t need = work_bytes(rows_) - savings + kMargin + staging_bytes();
+    if (free_b < tier->free_floor() + need) {
+        if (!tier->partial_lend()) return fallback();
+        bounded_lent_ = true;   // reclaim even if a lend fails after closing some copies
+        if (!tier->lend(need)) return fallback();
+        tier->settle();
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return fallback();
+        }
+        if (free_b < tier->free_floor() + need) return fallback();
+    }
+    cudaError_t status = alloc_all();
+    if (status == cudaSuccess) {
+        const size_t bounds_bytes = (size_t) (g.n_expert + kBoundedPrefillExperts + 2) * sizeof(int32_t);
+        status = cudaHostAlloc((void**) &bounded_host_, staging_bytes() + bounds_bytes, cudaHostAllocDefault);
+    }
+    if (status != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (status == cudaErrorMemoryAllocation) return fallback();
+        err = std::string("cannot prepare bounded prefill buffers: ") + cudaGetErrorString(status);
+        const bool lent = bounded_lent_;
+        free_all();
+        if (lent) {
+            std::string restore_err;
+            (void) restore_tier(st, restore_err);
+        }
+        return false;
+    }
+    pass_streams_.assign(1, w_->streams);
+    pass_io_.assign(1, w_->io);
+    began_ = true;
+    return true;
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
@@ -344,7 +429,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         float* sb = (float*) bufs_.take((size_t) rows_ * kStreams * g.n_embd * 4, ok);
         int32_t* io = ok ? (int32_t*) bufs_.take((size_t) 2 * rows_ * 4, ok) : nullptr;
         if (!ok) {   // fewer chunks a pass: those that fit
-            if (cudaGetLastError() == cudaErrorMemoryAllocation) break;
+            (void) cudaGetLastError();
+            if (bufs_.allocation_error == cudaErrorMemoryAllocation) break;
             free_all();
             err = "cannot allocate the prompt pass";
             return false;
@@ -400,10 +486,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
+    const bool bounded = bounded_, restore = !bounded || bounded_lent_;
     began_ = false;
-    cudaStreamSynchronize(st);
+    const cudaError_t status = cudaStreamSynchronize(st);
     free_all();
-    return restore_tier(st, err);
+    const bool restored = !restore || restore_tier(st, err);
+    if (bounded && status != cudaSuccess && err.empty())
+        err = std::string("bounded prefill stream: ") + cudaGetErrorString(status);
+    return restored && (!bounded || status == cudaSuccess);
 }
 
 uint64_t PromptPath::held_bytes() const {
@@ -528,7 +618,7 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 }
 
 void PromptPath::start(cudaStream_t st) {
-    first_pending_ = staging_ && m_.geo().n_moe > 0;
+    first_pending_ = !bounded_ && staging_ && m_.geo().n_moe > 0;
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);
@@ -659,17 +749,109 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 }
 
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    if (bounded_) {
+        bounded_experts(l, lat, ids, rows, out, st);
+        return;
+    }
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, act_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), act_, rows, ids, rows,
+    expert_products(g, eb_, up_ptrs_ + (size_t) l * NE, dn_ptrs_ + (size_t) l * NE, act_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st);
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.
         if (l + 1 < g.n_moe) issue(l + 1, rows);
+    }
+}
+
+void PromptPath::bounded_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    const auto& g = m_.geo();
+    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+    const size_t slot = m_.stage_slot(), bytes = m_.pack().experts[l].blob_bytes;
+    const size_t down_off = (size_t) F * (LT / 32) * 17;   // packed [up | down], with no padding between matrices
+    const auto check = [l](cudaError_t status, const char* what) {
+        if (status != cudaSuccess)
+            throw std::runtime_error("bounded prefill layer " + std::to_string(l) + " " + what + ": " + cudaGetErrorString(status));
+    };
+    auto* bounds = reinterpret_cast<int32_t*>(bounded_host_ + staging_bytes());
+    auto* group_bounds = bounds + NE + 1;
+    mx::quantize_tokens(lat, rows, LT, LT, act_, st);
+    check(cudaGetLastError(), "quantize latent inputs");
+    bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
+    check(cudaMemcpyAsync(bounds, eb_.bounds, (size_t) (NE + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st), "read routing bounds");
+    check(cudaStreamSynchronize(st), "sort routed pairs");
+    if (bounds[0] != 0 || bounds[NE] != rows * g.n_used || !std::is_sorted(bounds, bounds + NE + 1))
+        throw std::runtime_error("bounded prefill: incomplete routed pairs at layer " + std::to_string(l));
+
+    for (int e = 0; e < NE;) {
+        const auto group = next_bounded_expert_group({bounds, (size_t) NE + 1}, e);
+        if (group.count == 0) break;
+        mx::BlobTable up_blobs, dn_blobs;
+        up_blobs.n = dn_blobs.n = group.count;
+        int off_card = 0;
+        for (int j = 0; j < group.count; ++j) {
+            const int expert = group.experts[j];
+            const auto src = m_.tier()->locate(l, expert);
+            const uint8_t* dev = src.dev;
+            if (!dev) {
+                const size_t at = (size_t) off_card++ * slot;
+                uint8_t* host = bounded_host_ + at;
+                if (src.pinned) std::memcpy(host, src.pinned, bytes);
+                else if (!m_.read_prompt_expert(l, expert, host, bytes))
+                    throw std::runtime_error("bounded prefill: cannot read layer " + std::to_string(l) + " expert " + std::to_string(expert));
+                dev = staging_ + at;
+            }
+            up_blobs.blob[j] = dev;
+            dn_blobs.blob[j] = dev + down_off;
+        }
+        if (off_card > 0)
+            check(cudaMemcpyAsync(staging_, bounded_host_, (size_t) off_card * slot, cudaMemcpyHostToDevice, st), "stage experts");
+        mx::write_table(up_blobs, up_ptrs_, st);
+        check(cudaGetLastError(), "write up addresses");
+        mx::write_table(dn_blobs, dn_ptrs_, st);
+        check(cudaGetLastError(), "write down addresses");
+        std::copy_n(group.bounds.data(), group.count + 1, group_bounds);
+        check(cudaMemcpyAsync(eb_.bounds, group_bounds, (size_t) (group.count + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, st),
+              "stage group bounds");
+        mx::plan_blocks_w4(eb_.bounds, group.count, eb_.blk, st);
+        check(cudaGetLastError(), "plan expert blocks");
+
+        const int pairs = group.bounds[group.count];
+        mx::Product up;
+        up.blobs = up_ptrs_;
+        up.w_rows = F;
+        up.w_cols = LT;
+        up.n = group.count;
+        up.act = act_;
+        up.act_rows = rows;
+        up.bounds = eb_.bounds;
+        up.blk_off = eb_.blk;
+        up.blocks = mx::max_blocks_w4(pairs, group.count);
+        up.ids = eb_.tok + group.first;
+        up.w_mxfp4 = up.prefer_w4_wmma = true;
+        up.relu2_act = eb_.xq_h;
+        up.relu2_rows = pairs;
+        up.relu2_cap = g.clamp;
+        if (!mx::try_run_w4_wmma(up, st)) throw std::runtime_error("bounded prefill: up WMMA dispatch refused");
+        check(cudaGetLastError(), "launch up WMMA");
+
+        mx::Product dn = up;
+        dn.blobs = dn_ptrs_;   // separate matrix addresses keep w_off zero for both products
+        dn.w_rows = LT;
+        dn.w_cols = F;
+        dn.act = eb_.xq_h;
+        dn.act_rows = pairs;
+        dn.ids = nullptr;
+        dn.relu2_act = nullptr;
+        dn.dst_ids = eb_.dst + group.first;
+        dn.dst = out;
+        dn.ld_dst = LT;
+        if (!mx::try_run_w4_wmma(dn, st)) throw std::runtime_error("bounded prefill: down WMMA dispatch refused");
+        check(cudaGetLastError(), "launch down WMMA");
+        // The one bank (including its pinned source and bounds) cannot be reused until both products finish.
+        check(cudaStreamSynchronize(st), "finish expert group");
     }
 }
 

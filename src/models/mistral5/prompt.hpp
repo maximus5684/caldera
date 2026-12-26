@@ -34,6 +34,7 @@ struct PromptBuffers {
     std::vector<void*> owned;
     uint8_t* base = nullptr;
     size_t left = 0;
+    cudaError_t allocation_error = cudaSuccess;
     void* take(size_t bytes, bool& ok);
 };
 
@@ -75,6 +76,10 @@ public:
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
+    /// The file-spill experiment: lend only as needed for one chunk and a single expert bank.
+    bool begin_bounded(cudaStream_t st, bool& windows, std::string& err);
+    bool bounded_enabled() const { return bounded_enabled_; }
+    bool bounded() const { return began_ && bounded_; }
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -120,7 +125,11 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
-    size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    void bounded_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    size_t staging_bytes() const {
+        const size_t bank = (size_t) stage_n_ * m_.stage_slot();
+        return bounded_ ? bank : 2 * bank + 4096;
+    }
     cudaError_t alloc_all();
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
@@ -133,6 +142,8 @@ private:
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
     bool began_ = false;
+    bool bounded_enabled_ = false, bounded_ = false, bounded_lent_ = false;
+    uint8_t* bounded_host_ = nullptr;     // one pinned bank for RAM and file experts
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
@@ -143,8 +154,8 @@ private:
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
-    const void** up_ptrs_ = nullptr;
-    const void** dn_ptrs_ = nullptr;
+    unsigned long long* up_ptrs_ = nullptr;
+    unsigned long long* dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
     struct Staged {

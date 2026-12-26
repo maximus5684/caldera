@@ -71,8 +71,13 @@ struct Product {
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
+    bool prefer_w4_wmma = false;        ///< internal opt-in for batched W4A8 on supported devices and layouts
 };
 
 void run(const Product& p, void* stream);
+/// True only when the active device and build support the gfx1101 W4 WMMA product.
+bool w4_wmma_available();
+/// Submit only the WMMA implementation; false means no launch (no scalar fallback).
+bool try_run_w4_wmma(const Product& p, void* stream);
 
 }  // namespace basalt::prefill::mxfp8

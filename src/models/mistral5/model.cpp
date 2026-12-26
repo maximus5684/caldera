@@ -512,6 +512,18 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     return true;
 }
 
+bool Mistral5Model::read_prompt_expert(int layer, int expert, uint8_t* dst, size_t bytes) const {
+    if (fd_ < 0 || layer < 0 || (size_t) layer >= pack_.experts.size() || expert < 0 || expert >= geo().n_expert)
+        return false;
+    const auto& range = pack_.experts_range;
+    const auto& lay = pack_.experts[layer];
+    // Check the complete layer first, making the individual expert's offset safe to compute.
+    if (bytes == 0 || bytes != lay.blob_bytes || lay.offset > range.bytes ||
+        lay.blob_bytes > (range.bytes - lay.offset) / (uint64_t) geo().n_expert)
+        return false;
+    return platform::pread_all(fd_, dst, bytes, range.offset + lay.offset + (uint64_t) expert * bytes);
+}
+
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))

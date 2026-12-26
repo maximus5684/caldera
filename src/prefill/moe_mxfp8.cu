@@ -5,6 +5,9 @@
 #include "basalt/kernels/f16_bits.hpp"
 
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+#if defined(BASALT_MXFP4_WMMA_GFX1101)
+#include "moe_mxfp8_w4_dispatch.hpp"
+#endif
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1009,6 +1012,130 @@ bool is_gfx12_device() {
     return v;
 }
 
+#if defined(BASALT_MXFP4_WMMA_GFX1101)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+// Two wave32 fragments cover 16 rows by one 32-column MX output scaling group.
+__device__ __forceinline__ void w4_wmma_gfx1101(const Product& p,
+                                                float (&sq)[detail::kW4WmmaRows][detail::kW4WmmaCols]) {
+    constexpr int M = detail::kW4WmmaRows, N = detail::kW4WmmaCols, kTiles = detail::kW4WmmaTiles;
+    const int blk = (int)blockIdx.y / kTiles;
+    if (blk >= p.blk_off[p.n]) return;
+    int lo = 0, hi = p.n - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (p.blk_off[mid] <= blk) lo = mid;
+        else hi = mid - 1;
+    }
+    const int e = lo;
+    const int64_t row = (int64_t)p.bounds[e] + (blk - p.blk_off[e]) * (int64_t)kBlockTokensW4 +
+                        ((int)blockIdx.y % kTiles) * M;
+    if (row >= p.bounds[e + 1]) return;
+    const int rows = (int)min((int64_t)M, p.bounds[e + 1] - row);
+    const int tid = (int)threadIdx.x, lane = tid & 31, x = lane & 15;
+    const int col0 = (int)blockIdx.x * N;
+    const int col = col0 + (tid / 32) * M + x;
+    const int64_t ar = x < rows ? (p.ids ? p.ids[row + x] : row + x) : 0;
+    const auto* ac = static_cast<const uint8_t*>(p.act);
+    const auto* as = ac + scale_off(p.act_rows, p.w_cols);
+    const uint8_t* blob = p.blobs ? reinterpret_cast<const uint8_t*>(p.blobs[e]) : p.base + (size_t)e * p.stride;
+    const int64_t groups = p.w_cols / 32;
+    const auto* a = ac + ar * p.w_cols;
+    const auto* a_scales = as + ar * groups;
+    const auto* w = blob + col * groups * 17;
+
+    v8f32 acc{};
+    constexpr float fp4[] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                             -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+    for (int64_t g = 0; g < groups; ++g) {
+        const auto* ag = a + g * 32;
+        const auto* wg = w + g * 17;
+        const float wa_scale = x < rows ? ue8m0_to_f32(a_scales[g]) : 0.0f;
+        const float ww_scale = ue8m0_to_f32(wg[0]);
+        v16bf16 a0, a1, b0, b1;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const uint8_t q = wg[1 + k];
+            a0[k] = (__bf16)(x < rows ? e4m3_to_f32(ag[k]) : 0.0f);
+            a1[k] = (__bf16)(x < rows ? e4m3_to_f32(ag[16 + k]) : 0.0f);
+            b0[k] = (__bf16)fp4[q & 15];
+            b1[k] = (__bf16)fp4[q >> 4];
+        }
+        // Unscaled FP4 and FP8 codes are exactly representable in BF16. Applying the two block scales
+        // separately to the operands could overflow/underflow them even when their product is in range.
+        v8f32 sub = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, v8f32{});
+        sub = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, sub);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = (lane >> 4) + i * 2;
+            const float scale = __shfl_sync(0xffffffffu, wa_scale, r) * ww_scale;
+            acc[i] = fmaf(sub[i], scale, acc[i]);
+        }
+    }
+
+    if (!p.relu2_act) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = (lane >> 4) + i * 2;
+            if (r < rows) {
+                const int64_t dr = p.dst_ids ? p.dst_ids[row + r] : row + r;
+                p.dst[dr * p.ld_dst + col] = acc[i];
+            }
+        }
+        return;
+    }
+
+    // Transpose the two 16-column fragments in LDS so each wave can reduce one complete MXFP8 group.
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = (lane >> 4) + i * 2;
+        const float v = fmaxf(p.relu2_cap * tanhf(acc[i] / p.relu2_cap), 0.0f);
+        sq[r][col - col0] = v * v;
+    }
+    __syncthreads();
+    auto* qc = static_cast<uint8_t*>(p.relu2_act);
+    auto* qs = qc + scale_off(p.relu2_rows, p.w_rows);
+    for (int r = tid / N; r < rows; r += 2) {
+        const float h = sq[r][lane];
+        float amax = h;
+#pragma unroll
+        for (int step = 16; step > 0; step >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, step));
+        const uint8_t s = f32_to_ue8m0(amax);
+        const float inv = amax > 0.0f ? 1.0f / ue8m0_to_f32(s) : 0.0f;
+        const int64_t dr = p.dst_ids ? p.dst_ids[row + r] : row + r;
+        qc[dr * p.w_rows + col0 + lane] = f32_to_e4m3(h * inv);
+        if (lane == 0) qs[dr * (p.w_rows / N) + col0 / N] = s;
+    }
+}
+#endif
+
+__global__ __launch_bounds__(64) void w4_wmma_gfx1101_kernel(Product p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    __shared__ float sq[detail::kW4WmmaRows][detail::kW4WmmaCols];
+    w4_wmma_gfx1101(p, sq);
+#else
+    (void)p;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_trap();  // The host must never launch this code object on a different architecture.
+#endif
+#endif
+}
+
+bool current_device_has_w4_wmma() {
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    // The active device can change with peer work; cache only a successful query for this thread's last device.
+    thread_local int last_device = -1;
+    thread_local bool supported = false;
+    if (device != last_device) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
+        supported = prop.warpSize == 32 && detail::is_gfx1101_arch(prop.gcnArchName);
+        last_device = device;
+    }
+    return supported;
+}
+#endif
+
 __global__ void moe_mxfp8_run_kernel(Product p) {
     const int64_t blk = blockIdx.y;
     const int64_t total_blks = p.blk_off[p.n];
@@ -1122,8 +1249,37 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
     if (t.n <= 0) return;
     write_table_kernel<<<1, (unsigned) t.n, 0, (cudaStream_t) stream>>>(t, dst);
 }
+#if defined(BASALT_MXFP4_WMMA_GFX1101)
+bool detail::try_run_w4_wmma(const Product& p, void* stream) {
+    if (!w4_wmma_eligible(p) || !current_device_has_w4_wmma()) return false;
+    const dim3 grid((unsigned)(p.w_rows / kW4WmmaCols), (unsigned)(p.blocks * kW4WmmaTiles));
+    w4_wmma_gfx1101_kernel<<<grid, 64, 0, (cudaStream_t)stream>>>(p);
+    return true;
+}
+#endif
+bool w4_wmma_available() {
+#if defined(BASALT_MXFP4_WMMA_GFX1101)
+    return current_device_has_w4_wmma();
+#else
+    return false;
+#endif
+}
+
+bool try_run_w4_wmma(const Product& p, void* stream) {
+#if defined(BASALT_MXFP4_WMMA_GFX1101)
+    return detail::try_run_w4_wmma(p, stream);
+#else
+    (void) p;
+    (void) stream;
+    return false;
+#endif
+}
+
 void run(const Product& p, void* stream) {
     if (p.n <= 0 || p.blocks <= 0) return;
+#if defined(BASALT_MXFP4_WMMA_GFX1101)
+    if (p.prefer_w4_wmma && detail::try_run_w4_wmma(p, stream)) return;
+#endif
     const int64_t out_cols = p.swiglu ? (p.w_rows / 2) : p.w_rows;
     if (p.w_mxfp4 || p.relu2_act != nullptr) {
         dim3 grid((unsigned)((out_cols + 255) / 256), (unsigned) p.blocks);
@@ -1613,6 +1769,9 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
     write_table_kernel<<<1, kTableMax, 0, (cudaStream_t) stream>>>(t, dst);
     ck("write_table");
 }
+
+bool w4_wmma_available() { return false; }
+bool try_run_w4_wmma(const Product&, void*) { return false; }
 
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;

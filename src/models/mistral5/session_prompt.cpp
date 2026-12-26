@@ -4,6 +4,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prefill_policy.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -23,9 +24,17 @@ constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
     const int E = g_.n_embd;
     const bool file_windows = !embeds && file_prefill_windows();
-    windows |= file_windows;
     const bool tail = rows <= chunk_from();
-    if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
+    if (file_windows) {
+        if (!windows && tokens && segs_.empty() && rows >= kBoundedPrefillRows && prompt_->bounded_enabled()) {
+            if (!prompt_->begin_bounded(stream_, windows, err)) return false;
+        } else {
+            windows = true;
+        }
+        if (windows && prompt_->bounded() && !prompt_end(err)) return false;
+    } else if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) {
+        return false;
+    }
     if (windows || tail) {
         rows = std::min(file_windows ? kRows : kDecodeRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
@@ -150,8 +159,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     struct StopScope {
         const std::function<bool()>*& p;
-        ~StopScope() { p = nullptr; }
-    } stop_scope{stop_};
+        PromptPath& prompt;
+        cudaStream_t stream;
+        ~StopScope() {
+            p = nullptr;
+            // Also release the trial's scratch on early error or cancellation.
+            if (prompt.bounded()) {
+                std::string cleanup_err;
+                (void) prompt.end(stream, cleanup_err);
+            }
+        }
+    } stop_scope{stop_, *prompt_, stream_};
     stop_ = r.stop ? &r.stop : nullptr;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -173,15 +191,22 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
+        const bool bounded = prompt_->bounded();
+        if (bounded && cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: the bounded prefill chunk failed"};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
+        if (bounded)
+            basalt::log::info("basalt mistral5", "bounded GPU prefill: rows=%d pos=%lld progress=%d/%d (gfx1101 WMMA)", n,
+                              (long long) at, t0, r.n_tokens);
         if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
-            cudaStreamSynchronize(stream_);
+            if (!bounded) cudaStreamSynchronize(stream_);
             r.progress(t0);
         }
     }
     head_rows_ = 0;
+    if (prompt_->bounded() && !prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
     if (done == r.n_tokens) stale_ = false;
     return {};
