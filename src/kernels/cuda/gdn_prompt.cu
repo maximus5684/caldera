@@ -1127,7 +1127,7 @@ __global__ void __launch_bounds__((DV / 16) * 32, 4) gdn_chunk_coop_gfx12_kernel
     constexpr int PER_ROW = DV * (int) sizeof(In) / 16;
     constexpr int EL = 16 / (int) sizeof(In);
     extern __shared__ __align__(16) unsigned char backing[];
-    auto& sg = *reinterpret_cast<Stage<In, DV>*>(backing);
+    auto* sg_arr = reinterpret_cast<Stage<In, DV>*>(backing);
     __shared__ float s_tmp[NC][16][17];
 
     const int tid = threadIdx.x;
@@ -1162,8 +1162,6 @@ __global__ void __launch_bounds__((DV / 16) * 32, 4) gdn_chunk_coop_gfx12_kernel
     const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
     const Control* csrc = ctl + (int64_t) head * chunks;
     const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
-    const ControlTile& p = sg.control;
-
     auto lds_sync = []() {
         asm volatile("s_wait_dscnt 0" ::: "memory");
         if constexpr (NC > 1) {
@@ -1173,24 +1171,72 @@ __global__ void __launch_bounds__((DV / 16) * 32, 4) gdn_chunk_coop_gfx12_kernel
         asm volatile("" ::: "memory");
     };
 
-    for (int chunk = 0; chunk < chunks; ++chunk) {
-        if (chunk > 0) lds_sync();
-        const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
-        uint4* qd = reinterpret_cast<uint4*>(&sg.qk);
-#pragma unroll 1
-        for (int i = tid; i < (int) (sizeof(QkTile) / 16); i += NTH_C) qd[i] = __ldg(qs + i);
-        const uint4* cs = reinterpret_cast<const uint4*>(csrc + chunk);
-        uint4* cd = reinterpret_cast<uint4*>(&sg.control);
-#pragma unroll 1
-        for (int i = tid; i < (int) (sizeof(ControlTile) / 16); i += NTH_C) cd[i] = __ldg(cs + i);
-#pragma unroll 1
-        for (int i = tid; i < CK * PER_ROW; i += NTH_C) {
-            const int row = i / PER_ROW, c_el = (i % PER_ROW) * EL, t_idx = chunk * CK + row;
-            uint4* dst = reinterpret_cast<uint4*>(sg.value + value_index<DV>(row, c_el));
-            *dst = (t_idx < T) ? __ldg(reinterpret_cast<const uint4*>(vsrc + (int64_t) t_idx * C + c_el))
-                               : make_uint4(0, 0, 0, 0);
+    constexpr int kQVecs = (int) ((sizeof(QkTile) / 16 + NTH_C - 1) / NTH_C);
+    constexpr int kCVecs = (int) ((sizeof(ControlTile) / 16 + NTH_C - 1) / NTH_C);
+    constexpr int kVVecs = (CK * PER_ROW + NTH_C - 1) / NTH_C;
+
+    auto issue_chunk = [&](int ch_idx, uint4 rq[kQVecs], uint4 rc[kCVecs], uint4 rv[kVVecs]) {
+        const uint4* qs = reinterpret_cast<const uint4*>(qsrc + ch_idx);
+#pragma unroll
+        for (int k = 0; k < kQVecs; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(QkTile) / 16)) rq[k] = __ldg(qs + i);
         }
+        const uint4* cs = reinterpret_cast<const uint4*>(csrc + ch_idx);
+#pragma unroll
+        for (int k = 0; k < kCVecs; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(ControlTile) / 16)) rc[k] = __ldg(cs + i);
+        }
+#pragma unroll
+        for (int k = 0; k < kVVecs; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < CK * PER_ROW) {
+                const int row = i / PER_ROW, c_el = (i % PER_ROW) * EL, t_idx = ch_idx * CK + row;
+                rv[k] = (t_idx < T) ? __ldg(reinterpret_cast<const uint4*>(vsrc + (int64_t) t_idx * C + c_el))
+                                    : make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+
+    auto store_chunk = [&](Stage<In, DV>& dst_sg, const uint4 rq[kQVecs], const uint4 rc[kCVecs], const uint4 rv[kVVecs]) {
+        uint4* qd = reinterpret_cast<uint4*>(&dst_sg.qk);
+#pragma unroll
+        for (int k = 0; k < kQVecs; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(QkTile) / 16)) qd[i] = rq[k];
+        }
+        uint4* cd = reinterpret_cast<uint4*>(&dst_sg.control);
+#pragma unroll
+        for (int k = 0; k < kCVecs; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(ControlTile) / 16)) cd[i] = rc[k];
+        }
+#pragma unroll
+        for (int k = 0; k < kVVecs; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < CK * PER_ROW) {
+                const int row = i / PER_ROW, c_el = (i % PER_ROW) * EL;
+                *reinterpret_cast<uint4*>(dst_sg.value + value_index<DV>(row, c_el)) = rv[k];
+            }
+        }
+    };
+
+    if (chunks > 0) {
+        uint4 rq0[kQVecs], rc0[kCVecs], rv0[kVVecs];
+        issue_chunk(0, rq0, rc0, rv0);
+        store_chunk(sg_arr[0], rq0, rc0, rv0);
         lds_sync();
+    }
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        Stage<In, DV>& sg = sg_arr[chunk & 1];
+        const ControlTile& p = sg.control;
+        uint4 rq_nxt[kQVecs], rc_nxt[kCVecs], rv_nxt[kVVecs];
+        if (chunk + 1 < chunks) {
+            issue_chunk(chunk + 1, rq_nxt, rc_nxt, rv_nxt);
+            __builtin_amdgcn_sched_barrier(0);
+        }
 
         int d_col_l = d_col, d_r0_l = d_r0, col_l = col;
         asm("" : "+v"(d_col_l), "+v"(d_r0_l), "+v"(col_l));
@@ -1284,6 +1330,10 @@ __global__ void __launch_bounds__((DV / 16) * 32, 4) gdn_chunk_coop_gfx12_kernel
             __builtin_memcpy(&ka_t, kt_u, 16);
             st[m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ka_t, db, st[m]);
             __builtin_amdgcn_sched_barrier(0);
+        }
+        if (chunk + 1 < chunks) {
+            store_chunk(sg_arr[(chunk + 1) & 1], rq_nxt, rc_nxt, rv_nxt);
+            lds_sync();
         }
     }
 
@@ -2045,18 +2095,19 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
             int maj = 0, min = 0;
             (void) cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
             (void) cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
-            g12 = (maj == 12 || maj == 11 || (maj == 10 && min >= 3)) ? 2 : -1;
+            g12 = (maj == 12) ? 3 : ((maj == 11 || (maj == 10 && min >= 3)) ? 2 : -1);
             is_g12[dev].store(g12, std::memory_order_relaxed);
         }
-        if (g12 == 2) {
+        if (g12 >= 2) {
+            const size_t smem = (g12 == 3 ? 2 : 1) * sizeof(Stage<In, DV>);
             static std::atomic<bool> attr_coop12[64];
             if (!attr_coop12[dev].load(std::memory_order_acquire)) {
                 (void) cudaFuncSetAttribute(gdn_chunk_coop_gfx12_kernel<In, HV, DV>,
                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            (int) sizeof(Stage<In, DV>));
+                                            (int) smem);
                 attr_coop12[dev].store(true, std::memory_order_release);
             }
-            gdn_chunk_coop_gfx12_kernel<In, HV, DV><<<HV * (S / DV), (DV / 16) * 32, sizeof(Stage<In, DV>), s>>>(
+            gdn_chunk_coop_gfx12_kernel<In, HV, DV><<<HV * (S / DV), (DV / 16) * 32, smem, s>>>(
                 state, hist, qkv, conv_w, qk, ctl, y, T);
             return;
         }

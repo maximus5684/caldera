@@ -2796,8 +2796,8 @@ struct Fp8Q128GroupDevArgs {
     int n;
 };
 
-template<int BM, int BN, int WM, int WN>
-__global__ void __launch_bounds__(WM * WN * 32)
+template<int BM, int BN, int WM, int WN, int OCC = 2>
+__global__ void __launch_bounds__(WM * WN * 32, OCC)
 fp8_q_wmma_gfx12_grouped_kernel(Fp8Q128GroupDevArgs args, int N, int K) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     constexpr int BK = 128;
@@ -2847,7 +2847,120 @@ fp8_q_wmma_gfx12_grouped_kernel(Fp8Q128GroupDevArgs args, int N, int K) {
     };
 
     const int nkb = K / BK;
-    if constexpr (BM == 64) {
+    if constexpr (BM == 64 && BN == 64) {
+        const int r = tid >> 1;
+        const int seg = tid & 1;
+        const int gr = m0 + r;
+        const int gn = n0 + r;
+        const bool x_ok = gr < T;
+        const bool w_ok = gn < N;
+
+        auto load_x = [&](int kb_i, uint4 xr[4], float& xsv) {
+            if (x_ok) {
+                const uint4* xp = reinterpret_cast<const uint4*>(it.Xq + (size_t) gr * K + kb_i * 128 + seg * 64);
+#pragma unroll
+                for (int u = 0; u < 4; ++u) xr[u] = xp[u];
+                if (seg == 0) xsv = it.Xs[(size_t) gr * nkb + kb_i];
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) xr[u] = {0u, 0u, 0u, 0u};
+                xsv = 0.0f;
+            }
+        };
+        auto load_w = [&](int kb_i, uint4 wv[4], float& wsv) {
+            if (w_ok) {
+                const uint4* wp = reinterpret_cast<const uint4*>(it.W + (size_t) gn * K + kb_i * 128 + seg * 64);
+#pragma unroll
+                for (int u = 0; u < 4; ++u) wv[u] = wp[u];
+                if (seg == 0) wsv = it.Ws[(size_t) gn * nkb + kb_i];
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) wv[u] = {0u, 0u, 0u, 0u};
+                wsv = 0.0f;
+            }
+        };
+        auto commit = [&](const uint4 xr[4], float xsv, const uint4 wv[4], float wsv) {
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int blk = seg * 4 + u;
+                const int swz = (blk ^ (r & 7)) * 16;
+                *reinterpret_cast<uint4*>(&As[r][swz]) = xr[u];
+                *reinterpret_cast<uint4*>(&Bs[r][swz]) = wv[u];
+            }
+            if (seg == 0) {
+                xs[r] = xsv;
+                ws[r] = wsv;
+            }
+        };
+
+        if (nkb > 0) {
+            uint4 xr[4], wv[4];
+            float xsv = 0.0f, wsv = 0.0f;
+            load_x(0, xr, xsv);
+            load_w(0, wv, wsv);
+            commit(xr, xsv, wv, wsv);
+            lds_sync();
+
+            for (int kb = 0; kb < nkb; ++kb) {
+                uint4 nxr[4], nwv[4];
+                float nxsv = 0.0f, nwsv = 0.0f;
+                if (kb + 1 < nkb) {
+                    load_x(kb + 1, nxr, nxsv);
+                    load_w(kb + 1, nwv, nwsv);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+
+                fp8_g_v8f32 acc_blk[MT][NT];
+#pragma unroll
+                for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+                    for (int nj = 0; nj < NT; ++nj)
+                        acc_blk[mi][nj] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+                __builtin_amdgcn_s_setprio(1);
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    fp8_g_v2i32 a[MT], b[NT];
+#pragma unroll
+                    for (int mi = 0; mi < MT; ++mi) {
+                        const int ar = m_warp + mi * 16 + l_row;
+                        a[mi] = *reinterpret_cast<const fp8_g_v2i32*>(&As[ar][((u ^ (ar & 7)) * 16) + l_hk]);
+                    }
+#pragma unroll
+                    for (int nj = 0; nj < NT; ++nj) {
+                        const int br = n_warp + nj * 16 + l_row;
+                        b[nj] = *reinterpret_cast<const fp8_g_v2i32*>(&Bs[br][((u ^ (br & 7)) * 16) + l_hk]);
+                    }
+#pragma unroll
+                    for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+                        for (int nj = 0; nj < NT; ++nj)
+                            acc_blk[mi][nj] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a[mi], b[nj], acc_blk[mi][nj]);
+                }
+                __builtin_amdgcn_s_setprio(0);
+
+                float sw[NT];
+#pragma unroll
+                for (int nj = 0; nj < NT; ++nj) sw[nj] = ws[n_warp + nj * 16 + d_col];
+#pragma unroll
+                for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float sx = xs[m_warp + mi * 16 + d_r0 + i];
+#pragma unroll
+                        for (int nj = 0; nj < NT; ++nj)
+                            acc_tot[mi][nj][i] = fmaf(acc_blk[mi][nj][i], sx * sw[nj], acc_tot[mi][nj][i]);
+                    }
+                }
+
+                if (kb + 1 < nkb) {
+                    lds_sync();
+                    commit(nxr, nxsv, nwv, nwsv);
+                    lds_sync();
+                }
+            }
+        }
+    } else if constexpr (BM == 64) {
         // 128 threads, 2 threads/row: each thread loads 4 uint4 (64 FP8 bytes)
         const int r = tid >> 1;
         const int seg = tid & 1;
@@ -3344,11 +3457,13 @@ void Gemm::fp8_q_w128_grouped(const Fp8Q128GroupItem* items, int n, int64_t N, i
             args.item[i] = {b[i].Xq, b[i].Xs, b[i].W, b[i].Ws, b[i].Y, (int) b[i].T, ty};
             ty += (int) ((b[i].T + bm - 1) / bm);
         }
-        const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ty);
-        if (bm == 64)
-            fp8_q_wmma_gfx12_grouped_kernel<64, 128, 2, 2><<<grid, 128, 0, s>>>(args, (int) N, (int) K);
-        else
-            fp8_q_wmma_gfx12_grouped_kernel<16, 128, 1, 4><<<grid, 128, 0, s>>>(args, (int) N, (int) K);
+        if (bm == 64) {
+            const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ty);
+            fp8_q_wmma_gfx12_grouped_kernel<64, 64, 2, 2, 3><<<grid, 128, 0, s>>>(args, (int) N, (int) K);
+        } else {
+            const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ty);
+            fp8_q_wmma_gfx12_grouped_kernel<16, 128, 1, 4, 3><<<grid, 128, 0, s>>>(args, (int) N, (int) K);
+        }
     };
     dispatch(b_big, n_big, 64);
     dispatch(b_sml, n_sml, 16);
