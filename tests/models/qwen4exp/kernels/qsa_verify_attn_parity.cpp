@@ -13,7 +13,11 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "nvfp4_oracle.hpp"
 
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 #include <hip/hip_fp16.h>
+#else
+#include <cuda_fp16.h>
+#endif
 #include <basalt/gpu/runtime.hpp>
 
 #include <algorithm>

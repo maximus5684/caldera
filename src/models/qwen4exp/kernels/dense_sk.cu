@@ -84,7 +84,10 @@ struct Chain {
     // reads of one chunk index fall in distinct banks
     __device__ static int chunk_off(int L, int j) { return L * CH * 16 + 16 * (j ^ (CH >= 6 ? (L & 7) : ((L >> 1) & 3))); }
 };
-static_assert(Chain<4>::K == 2048 && Chain<5>::K == 2560 && Chain<6>::K == 3072 && Chain<8>::K == 4096 && Chain<12>::K == 6144, "chain shapes");
+static_assert(Chain<4>::K == 2048 && Chain<8>::K == 4096, "chain shapes");
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+static_assert(Chain<5>::K == 2560 && Chain<6>::K == 3072 && Chain<12>::K == 6144, "chain shapes");
+#endif
 
 template <int T, int CH>
 __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,

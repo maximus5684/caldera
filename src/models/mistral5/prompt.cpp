@@ -206,7 +206,7 @@ cudaError_t PromptPath::alloc_all() {
     blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
-        return status == cudaSuccess ? hipErrorUnknown : status;
+        return status == cudaSuccess ? cudaErrorUnknown : status;
     }
     plan_rows_ = 0;
     return staging_ ? cudaMemsetAsync(staging_, 0, bytes, copy_) : cudaSuccess;

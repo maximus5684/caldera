@@ -1312,8 +1312,8 @@ __device__ __forceinline__ float2 load_pair(const In* x, std::int64_t pair) {
         return reinterpret_cast<const float2*>(x)[pair];
     else {
         const std::uint32_t bits = reinterpret_cast<const std::uint32_t*>(x)[pair];
-        return make_float2(f32_from_bf16(static_cast<std::uint16_t>(bits & 0xFFFFu)),
-                           f32_from_bf16(static_cast<std::uint16_t>(bits >> 16)));
+        return make_float2(basalt::kernels::f32_from_bf16(static_cast<std::uint16_t>(bits & 0xFFFFu)),
+                           basalt::kernels::f32_from_bf16(static_cast<std::uint16_t>(bits >> 16)));
     }
 }
 

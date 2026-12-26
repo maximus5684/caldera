@@ -192,7 +192,7 @@ int main() {
         status = cudaDeviceCanAccessPeer(&ok01, 0, 1);
         if (status == cudaSuccess) status = cudaDeviceCanAccessPeer(&ok10, 1, 0);
     }
-    if (status != cudaSuccess && status != hipErrorNoDevice) {
+    if (status != cudaSuccess && status != cudaErrorNoDevice) {
         std::printf("FAIL peer capability query: %s\n", cudaGetErrorString(status));
         return 1;
     }

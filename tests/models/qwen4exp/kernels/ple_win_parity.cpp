@@ -8,7 +8,11 @@
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 #include <hip/hip_fp16.h>
+#else
+#include <cuda_fp16.h>
+#endif
 #include <basalt/gpu/runtime.hpp>
 
 #include <cstdio>

@@ -771,11 +771,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
                 for (int ni = 0; ni < kNt; ++ni) {
                     unsigned bf0, bf1;
                     const int br = ni * 8 + b_rin;
-#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
                     ldmatrix_x2(bf0, bf1, &shared.staging.activations[slot][warp][br * kTileK + swizzle_xor_64(br, ks * 16 + b_koff)]);
-#else
-                    ldmatrix_x2(bf0, bf1, smem_addr(&shared.staging.activations[slot][warp][br * kTileK + swizzle_xor_64(br, ks * 16 + b_koff)]));
-#endif
                     mma_bf16(group_acc[ni], af, bf0, bf1);
                 }
             }

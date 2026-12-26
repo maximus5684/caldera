@@ -15,7 +15,11 @@
 
 #include "basalt/gpu/runtime.hpp"
 #if defined(BASALT_BACKEND_HIP)
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 #include <hip/hip_fp16.h>
+#else
+#include <cuda_fp16.h>
+#endif
 #include "basalt/gpu/hip_shim/cuda_fp8.h"
 #else
 #include <cuda_bf16.h>

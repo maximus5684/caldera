@@ -2231,8 +2231,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
             if (lane == 0) sc_out[(size_t) out_row * nkb + kb] = amax * (1.0f / 448.0f);
         }
 #endif
-        return;
-    }
+    } else {
 #if defined(__HIPCC__) && !(defined(__gfx1200__) || defined(__gfx1201__))
     uint16_t h0[2][8];
     uint16_t h1[2][8];
@@ -2310,6 +2309,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
         }
     }
 #endif
+    }
 }
 
 template<int K2, int N, bool FP8 = false>

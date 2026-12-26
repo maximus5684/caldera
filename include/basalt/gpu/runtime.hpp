@@ -12,10 +12,6 @@
 #if !defined(BASALT_BACKEND_HIP)
 
 #include <cuda_runtime.h>
-#if defined(BASALT_GPU_INCLUDE_BLAS)
-#include <cublas_v2.h>
-#include <cublasLt.h>
-#endif
 
 namespace basalt::gpu {
 inline constexpr bool kIsHip = false;
@@ -93,6 +89,8 @@ inline constexpr cudaError_t cudaSuccess                       = hipSuccess;
 inline constexpr cudaError_t cudaErrorMemoryAllocation         = hipErrorOutOfMemory;
 inline constexpr cudaError_t cudaErrorInvalidValue             = hipErrorInvalidValue;
 inline constexpr cudaError_t cudaErrorInvalidDevice            = hipErrorInvalidDevice;
+inline constexpr cudaError_t cudaErrorNoDevice                 = hipErrorNoDevice;
+inline constexpr cudaError_t cudaErrorUnknown                  = hipErrorUnknown;
 inline constexpr cudaError_t cudaErrorNotReady                 = hipErrorNotReady;
 inline constexpr cudaError_t cudaErrorPeerAccessAlreadyEnabled = hipErrorPeerAccessAlreadyEnabled;
 inline constexpr cudaError_t cudaErrorNotSupported             = hipErrorNotSupported;
@@ -938,7 +936,13 @@ __device__ __forceinline__ int __vabs4(int a) {
 #endif  // BASALT_BACKEND_HIP
 #endif  // BASALT_GPU_RUNTIME_HPP
 
-// ---- Optional cuBLASLt -> hipBLASLt mapping (outside main guard so late #define BASALT_GPU_INCLUDE_BLAS works) ----
+// ---- Optional cuBLAS / cuBLASLt (outside main guard so late #define BASALT_GPU_INCLUDE_BLAS works) ----
+#if !defined(BASALT_BACKEND_HIP) && defined(BASALT_GPU_INCLUDE_BLAS) && !defined(BASALT_GPU_RUNTIME_BLAS_HPP)
+#define BASALT_GPU_RUNTIME_BLAS_HPP
+#include <cublas_v2.h>
+#include <cublasLt.h>
+#endif
+
 #if defined(BASALT_BACKEND_HIP) && defined(BASALT_GPU_INCLUDE_BLAS) && !defined(BASALT_GPU_RUNTIME_BLAS_HPP)
 #define BASALT_GPU_RUNTIME_BLAS_HPP
 #include <hipblaslt/hipblaslt.h>
@@ -946,10 +950,12 @@ using cublasStatus_t               = hipblasStatus_t;
 using cublasLtHandle_t             = hipblasLtHandle_t;
 using cublasLtMatmulDesc_t         = hipblasLtMatmulDesc_t;
 using cublasLtMatrixLayout_t       = hipblasLtMatrixLayout_t;
+using cublasLtMatmulAlgo_t         = hipblasLtMatmulAlgo_t;
 using cublasLtMatmulPreference_t   = hipblasLtMatmulPreference_t;
 using cublasLtMatmulHeuristicResult_t = hipblasLtMatmulHeuristicResult_t;
 using cublasOperation_t            = hipblasOperation_t;
 using cublasComputeType_t          = hipblasComputeType_t;
+using cublasLtPointerMode_t        = hipblasLtPointerMode_t;
 using cudaDataType_t               = hipDataType;
 
 inline constexpr cublasStatus_t CUBLAS_STATUS_SUCCESS = HIPBLAS_STATUS_SUCCESS;
@@ -963,6 +969,8 @@ inline constexpr cudaDataType_t CUDA_R_8F_E4M3        = HIP_R_8F_E4M3;
 
 inline constexpr hipblasLtMatmulDescAttributes_t CUBLASLT_MATMUL_DESC_TRANSA = HIPBLASLT_MATMUL_DESC_TRANSA;
 inline constexpr hipblasLtMatmulDescAttributes_t CUBLASLT_MATMUL_DESC_TRANSB = HIPBLASLT_MATMUL_DESC_TRANSB;
+inline constexpr hipblasLtMatmulDescAttributes_t CUBLASLT_MATMUL_DESC_POINTER_MODE = HIPBLASLT_MATMUL_DESC_POINTER_MODE;
+inline constexpr hipblasLtPointerMode_t CUBLASLT_POINTER_MODE_DEVICE = HIPBLASLT_POINTER_MODE_DEVICE;
 inline constexpr hipblasLtMatmulPreferenceAttributes_t CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES =
     HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES;
 
