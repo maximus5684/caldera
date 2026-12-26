@@ -218,6 +218,11 @@ ThreadWaits threads_in_disk_wait() {
     return ThreadWaits{};   // state D and wchan are Linux readings; there is no per-thread wait address to list here
 }
 
+bool pcie_link_info(const std::string&, PcieLinkInfo& out) {
+    out = {};
+    return false;
+}
+
 #else
 // --------------------------------------------------------------------------------------------- Linux
 
@@ -320,6 +325,41 @@ ThreadWaits threads_in_disk_wait() {
         ++w.where[name.empty() || name == "0" ? "?" : name];
     }
     return w;
+}
+
+bool pcie_link_info(const std::string& pci_bus_id, PcieLinkInfo& out) {
+    out = {};
+    if (pci_bus_id.empty() || pci_bus_id.find('/') != std::string::npos ||
+        pci_bus_id.find("..") != std::string::npos) {
+        return false;
+    }
+    std::string bdf;
+    bdf.reserve(pci_bus_id.size());
+    for (char c : pci_bus_id) bdf.push_back((char) std::tolower((unsigned char) c));
+
+    const std::filesystem::path dev = std::filesystem::path("/sys/bus/pci/devices") / bdf;
+    std::string speed_line;
+    {
+        std::ifstream f(dev / "current_link_speed");
+        if (!f || !std::getline(f, speed_line)) return false;
+    }
+    int gen = 0;
+    if (speed_line.find("64.0") != std::string::npos) gen = 6;
+    else if (speed_line.find("32.0") != std::string::npos) gen = 5;
+    else if (speed_line.find("16.0") != std::string::npos) gen = 4;
+    else if (speed_line.find("8.0") != std::string::npos) gen = 3;
+    else if (speed_line.find("5.0") != std::string::npos) gen = 2;
+    else if (speed_line.find("2.5") != std::string::npos) gen = 1;
+    if (gen == 0) return false;
+
+    int width = 0;
+    {
+        std::ifstream f(dev / "current_link_width");
+        if (!f || !(f >> width) || width <= 0) return false;
+    }
+    out.generation = gen;
+    out.width = width;
+    return true;
 }
 
 #endif

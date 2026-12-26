@@ -4,6 +4,7 @@
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
+#include "basalt/platform/system.hpp"
 
 #include "basalt/gpu/runtime.hpp"
 
@@ -101,6 +102,34 @@ DeviceRates device_rates(int ordinal) {
         cudaGetLastError();
         return r;
     }
+    // per lane and direction, after line encoding: 8b/10b to generation 2, 128b/130b from generation 3 on
+    static constexpr double kLaneBytes[] = {0, 0.25e9, 0.5e9, 0.985e9, 1.969e9, 3.938e9, 7.877e9};
+#if defined(BASALT_BACKEND_HIP)
+    int integrated = 0;
+    const bool asked = hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, ordinal) == hipSuccess;
+    if (!asked) (void) hipGetLastError();
+    const bool on_link = !asked || integrated == 0;
+    platform::PcieLinkInfo pcie;
+    if (on_link && platform::pcie_link_info(bus, pcie) && pcie.generation >= 1 && pcie.generation <= 6 &&
+        pcie.width > 0) {
+        r.link_bytes = kLaneBytes[pcie.generation] * pcie.width;
+    }
+    int clk_khz = 0;
+    if (hipDeviceGetAttribute(&clk_khz, hipDeviceAttributeClockRate, ordinal) == hipSuccess && clk_khz > 0) {
+        r.sm_hz = (double) sms * (double) clk_khz * 1e3;
+    } else {
+        (void) hipGetLastError();
+    }
+    int mem_khz = 0, bus_bits = 0;
+    if (hipDeviceGetAttribute(&mem_khz, hipDeviceAttributeMemoryClockRate, ordinal) == hipSuccess &&
+        hipDeviceGetAttribute(&bus_bits, hipDeviceAttributeMemoryBusWidth, ordinal) == hipSuccess &&
+        mem_khz > 0 && bus_bits > 0) {
+        r.mem_bytes = 2.0 * (double) mem_khz * 1e3 * ((double) bus_bits / 8.0);
+    } else {
+        (void) hipGetLastError();
+    }
+    return r;
+#else
     const platform::DynLib lib = platform::DynLib::open_nvml();
     if (!lib) return r;
     const auto init = lib.sym<int (*)()>("nvmlInit_v2");
@@ -113,8 +142,6 @@ DeviceRates device_rates(int ordinal) {
     void* h = nullptr;
     unsigned g = 0, w = 0, mhz = 0;
     if (by_bus(bus.c_str(), &h) == 0) {
-        // per lane and direction, after line encoding: 8b/10b to generation 2, 128b/130b from generation 3 on
-        static constexpr double kLaneBytes[] = {0, 0.25e9, 0.5e9, 0.985e9, 1.969e9, 3.938e9, 7.877e9};
         // an integrated GPU hangs off no PCIe link, yet its driver answers generation 1 at width x1, both with
         // NVML_SUCCESS: a plan built on that 0.25 GB/s "link" is worse off than on nothing, which is what a card
         // NVML cannot open leaves as unknown.
@@ -128,6 +155,7 @@ DeviceRates device_rates(int ordinal) {
     }
     if (shut) shut();
     return r;
+#endif
 }
 
 namespace {

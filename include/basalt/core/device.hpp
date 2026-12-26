@@ -47,6 +47,7 @@ bool device_pci_bus_id(int ordinal, std::string& id);
 struct DeviceRates {
     double link_bytes = 0;    // bytes per second
     double sm_hz = 0;         // SMs x clock (cycles per second summed over SMs)
+    double mem_bytes = 0;     // device memory bandwidth in bytes per second (0 when unknown)
 };
 DeviceRates device_rates(int ordinal);
 

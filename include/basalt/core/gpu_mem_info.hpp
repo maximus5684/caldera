@@ -113,4 +113,14 @@ inline bool current_device_unified_memory() {
     return !nvml_device_memory(own_free, own_total);
 }
 
+/// Maximum auto-selected CPU pool workers on an AMD integrated APU (UMA), so CPU offload
+/// does not saturate shared DRAM bandwidth and starve the iGPU. Returns 0 when uncapped.
+inline int uma_auto_pool_worker_cap() {
+#if defined(BASALT_BACKEND_HIP)
+    return current_device_integrated() ? 4 : 0;
+#else
+    return 0;
+#endif
+}
+
 }  // namespace basalt::core

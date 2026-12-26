@@ -86,4 +86,12 @@ ThreadWaits threads_in_disk_wait();
 /// started.
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr);
 
+/// Current PCIe link generation (1..6) and lane width (>= 1) for `pci_bus_id` (e.g. "0000:03:00.0").
+/// Returns false when unavailable (including on Windows or for integrated devices without a PCIe link).
+struct PcieLinkInfo {
+    int generation = 0;
+    int width = 0;
+};
+bool pcie_link_info(const std::string& pci_bus_id, PcieLinkInfo& out);
+
 }  // namespace basalt::platform

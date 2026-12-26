@@ -1,5 +1,6 @@
 // src/core/ram_load.cpp - the RAM tier's memory: allocation, pinning and registration.
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -221,10 +222,17 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
             // so working-set locks do not compete for the same physical memory pool.
             p.lock_note = "none (kept pageable)";
         } else {
-            p.lock_off = p.registered_bytes;
-            const auto lr = platform::lock_resident((uint8_t*) base + p.lock_off, lock_bytes - p.lock_off);
-            p.locked_bytes = lr.locked_bytes;
-            p.lock_note = lr.note;
+#if defined(BASALT_BACKEND_HIP)
+            if (current_device_integrated()) {
+                p.lock_note = "none (unified memory, kept pageable)";
+            } else
+#endif
+            {
+                p.lock_off = p.registered_bytes;
+                const auto lr = platform::lock_resident((uint8_t*) base + p.lock_off, lock_bytes - p.lock_off);
+                p.locked_bytes = lr.locked_bytes;
+                p.lock_note = lr.note;
+            }
         }
     }
     return p;
@@ -238,6 +246,12 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
     RamPin p;
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto lock_rest = [&](uint64_t from) {
+#if defined(BASALT_BACKEND_HIP)
+        if (current_device_integrated()) {
+            p.lock_note = "none (unified memory, kept pageable)";
+            return;
+        }
+#endif
         const platform::LockResult lr = platform::lock_resident((uint8_t*) base + from, lock_bytes - from);
         p.locked_bytes = lr.locked_bytes;
         p.lock_off = from;
