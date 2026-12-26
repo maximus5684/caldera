@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -493,6 +494,48 @@ uint64_t sample_available_memory(LoadMemorySample* sample = nullptr) {
 bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
                            const std::string& cgroup_root_arg) {
     return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg);
+}
+
+std::optional<uint64_t> cgroup_vram_available(std::string_view pci, const std::string& self_cgroup,
+                                              const std::string& cgroup_root) {
+    const std::filesystem::path root = cgroup_root.empty() ? platform::cgroup_root() : cgroup_root;
+    if (root.empty() || pci.empty()) return std::nullopt;
+    std::ifstream groups(self_cgroup.empty() ? platform::self_cgroup_path() : self_cgroup);
+    std::string group;
+    while (std::getline(groups, group) && group.rfind("0::/", 0) != 0) {}
+    if (group.rfind("0::/", 0) != 0) return std::nullopt;
+    auto path = root;
+    for (const auto& part : std::filesystem::path(group.substr(4))) {
+        if (part == ".." || part == "." || part.has_root_path()) return std::nullopt;
+        path /= part;
+    }
+    std::string region = "drm/";
+    for (char c : pci) region += c >= 'A' && c <= 'F' ? char(c + ('a' - 'A')) : c;
+    region += "/vram";
+    auto value = [&region](const std::filesystem::path& file) -> std::optional<uint64_t> {
+        std::ifstream input(file);
+        std::string key, field;
+        while (input >> key >> field) {
+            if (key != region) continue;
+            uint64_t bytes = 0;
+            const auto end = field.data() + field.size();
+            const auto result = std::from_chars(field.data(), end, bytes);
+            if (result.ec == std::errc{} && result.ptr == end) return bytes;
+            break;   // unlimited ("max") or not a usable value
+        }
+        return std::nullopt;
+    };
+    std::optional<uint64_t> available;
+    for (;;) {
+        if (const auto cap = value(path / "dmem.max")) {
+            if (const auto usage = value(path / "dmem.current")) {
+                const uint64_t room = *cap > *usage ? *cap - *usage : 0;
+                available = available ? std::min(*available, room) : room;
+            }
+        }
+        if (path == root) return available;
+        path = path.parent_path();
+    }
 }
 
 uint64_t available_memory() { return sample_available_memory(); }

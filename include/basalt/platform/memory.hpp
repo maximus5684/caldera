@@ -207,6 +207,11 @@ struct HostMemory {
 bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const std::string& self_cgroup = "",
                            const std::string& cgroup_root = "");
 
+/// Least dmem.max - dmem.current for the PCI device's VRAM across visible cgroup v2 ancestors. nullopt means no
+/// readable finite limit for the device; zero is a real exhausted limit. Optional paths are for fixture tests.
+std::optional<uint64_t> cgroup_vram_available(std::string_view pci, const std::string& self_cgroup = "",
+                                              const std::string& cgroup_root = "");
+
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
 uint64_t available_memory();

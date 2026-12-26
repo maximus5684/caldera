@@ -32,5 +32,24 @@ class Fixtures(unittest.TestCase):
                 self.assertNotIn(DEEPSEEK_EOS, t)
 
 
+    def test_mistral5_fixtures_use_tekken_chat_framing(self):
+        fixtures = BENCH / "mistral5"
+        # BOS, a settings block with reasoning effort set to low, then [INST].
+        prefix = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3]
+        prefill = [line for line in (fixtures / "prefill.ids").read_text().splitlines() if line.strip()]
+        self.assertEqual(len(prefill), 3)  # fixed prefix, repeatable body, fixed suffix
+        parts = [[int(token) for token in line.split(",")] for line in prefill]
+        self.assertNotIn(1, parts[1])  # no BOS in the repeatable body
+        self.assertNotIn(4, parts[1])  # no [/INST] in the repeatable body
+        prompts = {name: ids(fixtures / f"{name}.ids") for name in ("conv", "struct", "prose")}
+        prompts["prefill"] = parts[0] + parts[1] + parts[2]
+        for name, prompt in prompts.items():
+            with self.subTest(fixture=name):
+                self.assertEqual(prompt[:len(prefix)], prefix)
+                self.assertEqual(prompt[-1], 4)  # [/INST], immediately before generation
+                self.assertNotIn(2, prompt)  # EOS
+                self.assertTrue(all(0 <= token < 262_144 for token in prompt))
+
+
 if __name__ == "__main__":
     unittest.main()

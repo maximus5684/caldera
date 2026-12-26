@@ -1378,11 +1378,21 @@ public:
             const int64_t left = max_new > 0 ? max_new - produced_n : (int64_t) most;
             const int cap = (int) std::min<int64_t>(most, left) - 1;
             if (cap >= basalt::spec::SuffixDrafter::LONG_ORDER) {
-                const int sk = rt_.sfx->propose_series(
+                int sk = rt_.sfx->propose_series(
                     (size_t) std::max<int64_t>(0, produced_n), cap, sbuf_.data(),
                     [this](int32_t id) { return runtime_.token_bytes(id); },
                     [this](std::string_view s) { return runtime_.text_tokenizer.whole_id(s); },
                     /*prompt_numbers=*/true);
+                if (!sk && runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present) {
+                    sk = rt_.sfx->propose_fields(
+                        (size_t) std::max<int64_t>(0, produced_n), cap, sbuf_.data(),
+                        [this](int32_t id) { return runtime_.token_bytes(id); },
+                        [this](std::string_view s, std::vector<int32_t>& ids) {
+                            return runtime_.text_tokenizer.encode_proposal(s, ids) &&
+                                   std::all_of(ids.begin(), ids.end(),
+                                               [this](int32_t id) { return id >= 0 && id < runtime_.n_vocab; });
+                        });
+                }
                 if (sk >= basalt::spec::SuffixDrafter::LONG_ORDER && (n_draft_ == 0 || sbuf_[0] == drafts_[0])) {
                     T = sk + 1;
                     from_sfx = true;
@@ -1697,6 +1707,9 @@ private:
     void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
+    void shift_media_offsets(int64_t delta) override {
+        for (auto& b : blocks_) b.at += delta;
+    }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     Flow prompt_end() override {
         rt_.session().admissions_follow(runtime_.admit_hold);

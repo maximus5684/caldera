@@ -32,6 +32,19 @@ const uint8_t* Prefill::Run::Chunk::Experts::Group::other_card(int32_t e) {
 
 // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
 bool Prefill::Run::Chunk::Experts::Group::start_staging() {
+    if (!stream_all && lay.native) {
+        auto is_res = [&](int32_t e) -> bool {
+            return (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) ||
+                   (m.ring_peer && m.ring_peer->slot_ptr(l, e) != nullptr);
+        };
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            const bool ra = is_res(a), rb = is_res(b);
+            if (ra != rb) return ra;
+            const int ga = lay.gu_type(l, a), gb = lay.gu_type(l, b);
+            if (ga != gb) return ga < gb;
+            return lay.d_type(l, a) < lay.d_type(l, b);
+        });
+    }
     stage_of.assign(order.size(), -1);
     // the unpinned ones are copied to pinned buffers by the stager's threads, in this order
     job_of.assign(order.size(), -1);
@@ -99,11 +112,13 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
     for (int i = 0; i < m.dq_slots; ++i) m.dq_of[i] = -1;   // the ring's contents are this layer's
     if (!stream_all) {
         size_t staged = 0;
+        size_t streamed_staged = 0, streamed_done = 0;
         // staged this far ahead, a slot is copied into again only after the group that read it
         const size_t lookahead = STAGE - MMQ_GROUP - 1;
         for (size_t j = 0; j < order.size(); ++j) {
-            while (staged < order.size() && staged <= j + lookahead) {
+            while (staged < order.size() && streamed_staged - streamed_done < lookahead) {
                 if (!stage_one(staged)) return false;
+                if (stage_of[staged] >= 0) ++streamed_staged;
                 ++staged;
             }
             const int32_t e = order[j];
@@ -113,8 +128,10 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 const uint8_t* bd = rs >= 0 && m.cache ? m.cache->device_slot(rs) : m.ring_peer->slot_ptr(l, e);
                 if (!compute(j, bd, -1)) return false;
             } else {
-                cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                const int q = (int) (j % (size_t) m.dq_slots);
+                if (m.dq_of[q] != -(int) j - 2) cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
+                ++streamed_done;
             }
         }
     } else {

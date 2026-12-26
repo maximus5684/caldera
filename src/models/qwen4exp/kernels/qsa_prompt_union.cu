@@ -1423,22 +1423,23 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
         }
         if (mine) {
             const int d_half_off = l_half * 8;
+            auto load_qm = [&](int k) -> uint4 {
+                if (qi >= n_q) return make_uint4(0, 0, 0, 0);
+                const size_t at = q_row_base + k * 16 + d_half_off;
+                if constexpr (BF) {
+                    const uint4 rm = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
+                    return make_uint4(pack_h2(bf_lo(rm.x), bf_hi(rm.x)), pack_h2(bf_lo(rm.y), bf_hi(rm.y)),
+                                      pack_h2(bf_lo(rm.z), bf_hi(rm.z)), pack_h2(bf_lo(rm.w), bf_hi(rm.w)));
+                } else {
+                    const float4* src = reinterpret_cast<const float4*>(static_cast<const float*>(q) + at);
+                    const float4 x0 = __ldg(src), y0 = __ldg(src + 1);
+                    return make_uint4(pack_h2(x0.x, x0.y), pack_h2(x0.z, x0.w), pack_h2(y0.x, y0.y), pack_h2(y0.z, y0.w));
+                }
+            };
+            uint4 qm = load_qm(0);
 #pragma unroll 1
             for (int k = 0; k < 16; ++k) {
                 const int d = k * 16;
-                uint4 qm = make_uint4(0, 0, 0, 0);
-                if (qi < n_q) {
-                    const size_t at = q_row_base + d + d_half_off;
-                    if constexpr (BF) {
-                        const uint4 rm = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
-                        qm = make_uint4(pack_h2(bf_lo(rm.x), bf_hi(rm.x)), pack_h2(bf_lo(rm.y), bf_hi(rm.y)),
-                                        pack_h2(bf_lo(rm.z), bf_hi(rm.z)), pack_h2(bf_lo(rm.w), bf_hi(rm.w)));
-                    } else {
-                        const float4* src = reinterpret_cast<const float4*>(static_cast<const float*>(q) + at);
-                        const float4 x0 = __ldg(src), y0 = __ldg(src + 1);
-                        qm = make_uint4(pack_h2(x0.x, x0.y), pack_h2(x0.z, x0.w), pack_h2(y0.x, y0.y), pack_h2(y0.z, y0.w));
-                    }
-                }
                 const uint4 qp = make_uint4(__shfl_xor_sync(0xffffffffu, qm.x, 16),
                                             __shfl_xor_sync(0xffffffffu, qm.y, 16),
                                             __shfl_xor_sync(0xffffffffu, qm.z, 16),
@@ -1446,6 +1447,7 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
                 uint4 qpair[2] = {l_half ? qp : qm, l_half ? qm : qp};
                 wmma_v16f16 qf16;
                 __builtin_memcpy(&qf16, qpair, 32);
+                if (k + 1 < 16) qm = load_qm(k + 1);
 #pragma unroll
                 for (int n = 0; n < N / 16; ++n) {
                     const int r = n * 16 + l_col;

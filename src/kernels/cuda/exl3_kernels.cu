@@ -1122,6 +1122,10 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #pragma unroll 1
             for (int half = 0; half < 2; ++half) {
                 const uint32_t* tw = (half == 0) ? tw0 : tw1;
+                uint4 xv_cur[2] = {
+                    __ldg(xp + 16 * b + 8 * half),
+                    __ldg(xp + 16 * b + 8 * half + 1)
+                };
                 {
                     uint32_t wi[LW::NW];
 #pragma unroll
@@ -1153,16 +1157,21 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
                         sa[nxt][w_r][w_c1] = an[2];
                         sa[nxt][w_r + 8][w_c1] = an[3];
                     }
+                    uint4 xv_nxt[2];
+                    if (i < 3) {
+                        xv_nxt[0] = __ldg(xp + 16 * b + 8 * half + 2 * (i + 1));
+                        xv_nxt[1] = __ldg(xp + 16 * b + 8 * half + 2 * (i + 1) + 1);
+                    }
                     basalt::gpu::wmma_v16f16 va;
                     __builtin_memcpy(&va, va_pair, 32);
-                    uint4 xv_pair[2] = {
-                        __ldg(xp + 16 * b + 8 * half + 2 * i),
-                        __ldg(xp + 16 * b + 8 * half + 2 * i + 1)
-                    };
                     basalt::gpu::wmma_v16f16 vb;
-                    __builtin_memcpy(&vb, xv_pair, 32);
+                    __builtin_memcpy(&vb, xv_cur, 32);
                     acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, acc);
-                    if (i < 3) __builtin_amdgcn_wave_barrier();
+                    if (i < 3) {
+                        xv_cur[0] = xv_nxt[0];
+                        xv_cur[1] = xv_nxt[1];
+                        __builtin_amdgcn_wave_barrier();
+                    }
                 }
             }
 #pragma unroll
@@ -1395,6 +1404,19 @@ static bool exl3_is_gfx11_device() {
     hipDeviceProp_t prop{};
     bool ok = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
               (std::strstr(prop.gcnArchName, "gfx11") != nullptr);
+    cached[dev] = ok ? 1 : -1;
+    return ok;
+}
+
+static bool exl3_is_gfx12_device() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static int cached[64] = {};
+    int v = cached[dev];
+    if (v != 0) return v > 0;
+    hipDeviceProp_t prop{};
+    bool ok = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
+              (std::strstr(prop.gcnArchName, "gfx12") != nullptr);
     cached[dev] = ok ? 1 : -1;
     return ok;
 }
@@ -1635,7 +1657,7 @@ exl3_pair_rows_v8_dev_t1_kernel(PairV8DevArgs a, Exl3FusedEpilogue ep = {}) {
 
 template<int NWARP, int EPILOGUE = 0>
 #if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : 4) exl3_pair_rows_v8_dev_kernel(
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : 4) exl3_pair_rows_v8_dev_kernel(
 #elif defined(BASALT_HIP_GFX103)
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_dev_kernel(
 #elif defined(__HIPCC__)
@@ -1797,7 +1819,9 @@ constexpr int kDqRow = kHad + 1;
 #endif
 constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block
-constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows
+constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);        // 64 KiB: full 128x128 tile
+constexpr size_t kDqSmem32 = (size_t) kDqHalf * kDqRow * sizeof(float);   // 32 KiB: 64x128 floats / 128x128 u16
+static_assert(kDqSmem32 >= (size_t) kHad * kHad * sizeof(uint16_t), "kDqSmem32 must hold 128x128 u16 staging");
 
 constexpr int kDqBatch = 16;   // experts one dequantizer launch covers
 
@@ -1847,6 +1871,11 @@ static __device__ __forceinline__ void lds_barrier_exl3_gfx11() {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
     __builtin_amdgcn_s_barrier();
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+    __builtin_amdgcn_s_barrier_signal(-1);
+    __builtin_amdgcn_s_barrier_wait(-1);
+    asm volatile("" ::: "memory");
 #else
     __syncthreads();
 #endif
@@ -1862,8 +1891,230 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     extern __shared__ float sm[];   // [output of the tile][input], rows kDqRow apart
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int kt_n = n_in / 16;
+#if defined(__HIPCC__)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr bool kDqUse32 = true;
+#else
+    constexpr bool kDqUse32 = !FP8;
+#endif
+    if constexpr (kDqUse32) {
+        const int r0 = (lane & 3) * 2;
+        using LW = LaneWin<K2, N>;
+        const LW lw(lane);
+        const int kt = warp & 7;
+        const int n8_base = warp >> 3;
+        const size_t k_off = (size_t) (8 * kb + kt) * tile_stride<K2, N>();
+        float v_top[16];
+        float v_bot[16];
+#pragma unroll
+        for (int half_out = 0; half_out < 2; ++half_out) {
+            if (half_out > 0) lds_barrier_exl3_gfx11();
+            {
+                uint32_t cur_w[LW::NW];
+                {
+                    const uint32_t* tp0 = w + band_words<K2, N>(8 * nb + 4 * half_out + n8_base, kt_n) + k_off;
+#pragma unroll
+                    for (int q = 0; q < LW::NW; ++q) cur_w[q] = __ldg(tp0 + lw.idx[q]);
+                }
+#pragma unroll
+                for (int iter = 0; iter < 2; ++iter) {
+                    uint32_t nxt_w[LW::NW];
+                    if (iter == 0) {
+                        const uint32_t* tp_nxt = w + band_words<K2, N>(8 * nb + 4 * half_out + n8_base + 2, kt_n) + k_off;
+#pragma unroll
+                        for (int q = 0; q < LW::NW; ++q) nxt_w[q] = __ldg(tp_nxt + lw.idx[q]);
+                    }
+                    uint32_t st[8];
+                    lw.states(cur_w, st);
+                    const int n8_rel = n8_base + 2 * iter;
+                    const int row0 = 16 * n8_rel + (lane >> 2);
+                    const int col0 = 16 * kt + r0;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float a, c;
+                        if constexpr (N) {
+                            constexpr PairRow p = pair_row(N);
+                            const uint32_t bits = pair_bits(st[2 * i + 1], p.mult, p.rot, p.mask0, p.mask1);
+                            a = __half2float(__ushort_as_half((unsigned short) (bits & 0xffffu)));
+                            c = __half2float(__ushort_as_half((unsigned short) (bits >> 16)));
+                        } else {
+                            a = mul1(st[2 * i]);
+                            c = mul1(st[2 * i + 1]);
+                        }
+                        const int rr = row0 + (i >> 1) * 8;
+                        const int cc = col0 + (i & 1) * 8;
+                        sm[dq_sm_idx(rr, cc)] = a + c;
+                        sm[dq_sm_idx(rr, cc + 1)] = a - c;
+                    }
+                    if (iter == 0) {
+#pragma unroll
+                        for (int q = 0; q < LW::NW; ++q) cur_w[q] = nxt_w[q];
+                    }
+                }
+            }
+            lds_barrier_exl3_gfx11();
+            {
+                const int g = t >> 6;
+                const int rr = t & 63;
+                const int cc = (g & 1) + ((g >> 1) << 5);
+                float v[16];
+#pragma unroll
+                for (int m = 0; m < 16; ++m) v[m] = sm[dq_sm_idx(rr, cc + 2 * m)];
+                dq_bfly<16>(v);
+#pragma unroll
+                for (int m = 0; m < 16; ++m) sm[dq_sm_idx(rr, cc + 2 * m)] = v[m];
+            }
+            lds_barrier_exl3_gfx11();
+            {
+                const int r_base = (t >> 5) * 4;
+                const int c_base = t & 31;
+                float v[16];
+#pragma unroll
+                for (int m = 0; m < 16; ++m) v[m] = sm[dq_sm_idx(r_base + (m & 3), c_base + (m >> 2) * 32)];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) dq_bfly<4>(v + r, 4);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) dq_bfly<4>(v + 4 * c);
+#pragma unroll
+                for (int m = 0; m < 16; ++m) sm[dq_sm_idx(r_base + (m & 3), c_base + (m >> 2) * 32)] = v[m];
+            }
+            lds_barrier_exl3_gfx11();
+            {
+                const int k = t & 127, j = t >> 7;
+                float* dst_v = (half_out == 0) ? v_top : v_bot;
+#pragma unroll
+                for (int m = 0; m < 16; ++m) dst_v[m] = sm[dq_sm_idx(4 * m + j, k)];
+                dq_bfly<16>(dst_v);
+            }
+        }
+        if constexpr (FP8) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            const int k = t & 127, j = t >> 7;
+            const int c = kb * kHad + k;
+            const float sc = 0.0078125f * __half2float(suh[c]);
+            constexpr int nwarps = kDqT >> 5;
+            uint8_t* const dst_u8 = reinterpret_cast<uint8_t*>(dst);
+            float* const sc_out = M.scales;
+            const int nkb = M.nkb;
+            const int c_off = kb * kHad + lane * 4;
+#pragma unroll
+            for (int half_out = 0; half_out < 2; ++half_out) {
+                lds_barrier_exl3_gfx11();
+#pragma unroll
+                for (int m = 0; m < 16; ++m) {
+                    const int r_loc = 4 * m + j;
+                    const int r = nb * kHad + half_out * kDqHalf + r_loc;
+                    const float val = (half_out == 0 ? (v_top[m] + v_bot[m]) : (v_top[m] - v_bot[m]))
+                                    * sc * __half2float(svh[r]);
+                    sm[dq_sm_idx(r_loc, k)] = val;
+                }
+                lds_barrier_exl3_gfx11();
+#pragma unroll
+                for (int r_loc = warp; r_loc < kDqHalf; r_loc += nwarps) {
+                    const float v0 = sm[dq_sm_idx(r_loc, lane * 4 + 0)];
+                    const float v1 = sm[dq_sm_idx(r_loc, lane * 4 + 1)];
+                    const float v2 = sm[dq_sm_idx(r_loc, lane * 4 + 2)];
+                    const float v3 = sm[dq_sm_idx(r_loc, lane * 4 + 3)];
+                    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+                    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+                    const float inv = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+                    const float q0 = fmaxf(-448.0f, fminf(448.0f, v0 * inv));
+                    const float q1 = fmaxf(-448.0f, fminf(448.0f, v1 * inv));
+                    const float q2 = fmaxf(-448.0f, fminf(448.0f, v2 * inv));
+                    const float q3 = fmaxf(-448.0f, fminf(448.0f, v3 * inv));
+                    uint32_t packed = __builtin_amdgcn_cvt_pk_fp8_f32(q0, q1, 0u, false);
+                    packed = __builtin_amdgcn_cvt_pk_fp8_f32(q2, q3, packed, true);
+                    const int out_row = row_mul * (nb * kHad + half_out * kDqHalf + r_loc) + row_add;
+                    *reinterpret_cast<uint32_t*>(dst_u8 + (size_t) out_row * n_in + c_off) = packed;
+                    if (lane == 0) sc_out[(size_t) out_row * nkb + kb] = amax * (1.0f / 448.0f);
+                }
+            }
+#endif
+            return;
+        }
+        lds_barrier_exl3_gfx11();
+        uint16_t* const sm_u16 = reinterpret_cast<uint16_t*>(sm);
+        {
+            const int k = t & 127, j = t >> 7;
+            const int c = kb * kHad + k;
+            const float sc = 0.0078125f * __half2float(suh[c]);
+#pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                const int r_loc = 4 * m + j;
+                const int r = nb * kHad + r_loc;
+                const float a = v_top[m], b = v_bot[m];
+                const float v0 = (a + b) * sc * __half2float(svh[r]);
+                const float v1 = (a - b) * sc * __half2float(svh[r + kDqHalf]);
+                sm_u16[r_loc * 128 + k] = __half_as_ushort(__float2half(v0));
+                sm_u16[(r_loc + kDqHalf) * 128 + k] = __half_as_ushort(__float2half(v1));
+            }
+        }
+        lds_barrier_exl3_gfx11();
+        constexpr int nwarps = kDqT >> 5;
+        const int c_off = kb * kHad + lane * 4;
+#pragma unroll
+        for (int r_loc = warp; r_loc < kHad; r_loc += nwarps) {
+            const uint2 packed = *reinterpret_cast<const uint2*>(sm_u16 + r_loc * 128 + lane * 4);
+            const int out_row = row_mul * (nb * kHad + r_loc) + row_add;
+            *reinterpret_cast<uint2*>(dst + (size_t) out_row * n_in + c_off) = packed;
+        }
+        return;
+    }
+#endif
     {   // the tile's 64 tiles over the warps; a lane's inputs r0, r0 + 1 and r0 + 8, r0 + 9 are stage 1's pairs
         const int r0 = (lane & 3) * 2;
+#if defined(__HIPCC__)
+        using LW = LaneWin<K2, N>;
+        const LW lw(lane);
+        const int kt = warp & 7;
+        const int n8_base = warp >> 3;
+        const size_t k_off = (size_t) (8 * kb + kt) * tile_stride<K2, N>();
+        uint32_t cur_w[LW::NW];
+        {
+            const uint32_t* tp0 = w + band_words<K2, N>(8 * nb + n8_base, kt_n) + k_off;
+#pragma unroll
+            for (int q = 0; q < LW::NW; ++q) cur_w[q] = __ldg(tp0 + lw.idx[q]);
+        }
+#pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
+            uint32_t nxt_w[LW::NW];
+            if (iter < 3) {
+                const uint32_t* tp_nxt = w + band_words<K2, N>(8 * nb + n8_base + 2 * (iter + 1), kt_n) + k_off;
+#pragma unroll
+                for (int q = 0; q < LW::NW; ++q) nxt_w[q] = __ldg(tp_nxt + lw.idx[q]);
+            }
+            uint32_t st[8];
+            lw.states(cur_w, st);
+            const int n8 = n8_base + 2 * iter;
+            const int row0 = 16 * n8 + (lane >> 2);
+            const int col0 = 16 * kt + r0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float a, c;
+                if constexpr (N) {
+                    constexpr PairRow p = pair_row(N);
+                    const uint32_t bits = pair_bits(st[2 * i + 1], p.mult, p.rot, p.mask0, p.mask1);
+                    a = __half2float(__ushort_as_half((unsigned short) (bits & 0xffffu)));
+                    c = __half2float(__ushort_as_half((unsigned short) (bits >> 16)));
+                } else {
+                    a = mul1(st[2 * i]);
+                    c = mul1(st[2 * i + 1]);
+                }
+                const int rr = row0 + (i >> 1) * 8;
+                const int cc = col0 + (i & 1) * 8;
+                sm[dq_sm_idx(rr, cc)] = a + c;
+                sm[dq_sm_idx(rr, cc + 1)] = a - c;
+            }
+            if (iter < 3) {
+#pragma unroll
+                for (int q = 0; q < LW::NW; ++q) cur_w[q] = nxt_w[q];
+            }
+        }
+#else
 #pragma unroll 1
         for (int j = warp; j < 64; j += kDqT / 32) {
             const int kt = j & 7, n8 = j >> 3;
@@ -1890,6 +2141,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
                 sm[dq_sm_idx(rr, cc + 1)] = a - c;
             }
         }
+#endif
     }
     lds_barrier_exl3_gfx11();
     {   // the inputs' stages 2 to 16: a row's 8 groups of 16 values 2 apart, the tile's 1024 groups two a thread
@@ -1981,6 +2233,56 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
 #endif
         return;
     }
+#if defined(__HIPCC__) && !(defined(__gfx1200__) || defined(__gfx1201__))
+    uint16_t h0[2][8];
+    uint16_t h1[2][8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = t + kDqT * i;
+        const int k = idx & 127, j = idx >> 7;
+        float v[16];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            v[m] = sm[dq_sm_idx(8 * m + j, k)];
+            v[8 + m] = sm[dq_sm_idx(kDqHalf + 8 * m + j, k)];
+        }
+        dq_bfly<8>(v);
+        dq_bfly<8>(v + 8);
+        const int c = kb * kHad + k;
+        const float sc = 0.0078125f * __half2float(suh[c]);
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int r = nb * kHad + 8 * m + j;
+            const float a = v[m], b = v[8 + m];
+            const float v0 = (a + b) * sc * __half2float(svh[r]);
+            const float v1 = (a - b) * sc * __half2float(svh[r + kDqHalf]);
+            h0[i][m] = __half_as_ushort(__float2half(v0));
+            h1[i][m] = __half_as_ushort(__float2half(v1));
+        }
+    }
+    lds_barrier_exl3_gfx11();
+    uint16_t* const sm_u16 = reinterpret_cast<uint16_t*>(sm);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = t + kDqT * i;
+        const int k = idx & 127, j = idx >> 7;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int r_loc = 8 * m + j;
+            sm_u16[r_loc * 132 + k] = h0[i][m];
+            sm_u16[(r_loc + kDqHalf) * 132 + k] = h1[i][m];
+        }
+    }
+    lds_barrier_exl3_gfx11();
+    constexpr int nwarps = kDqT >> 5;
+    const int c_off = kb * kHad + lane * 4;
+#pragma unroll
+    for (int r_loc = warp; r_loc < kHad; r_loc += nwarps) {
+        const uint2 packed = *reinterpret_cast<const uint2*>(sm_u16 + r_loc * 132 + lane * 4);
+        const int out_row = row_mul * (nb * kHad + r_loc) + row_add;
+        *reinterpret_cast<uint2*>(dst + (size_t) out_row * n_in + c_off) = packed;
+    }
+#else
 #pragma unroll
     for (int i = 0; i < 2; ++i) {   // an input's 16 outputs 8 apart: stages 8 to 32, then 64, the scales, the rounding
         const int idx = t + kDqT * i;
@@ -2007,10 +2309,15 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
             dst_col[(size_t) (r + kDqHalf) * rstride] = __half_as_ushort(__float2half(v1));
         }
     }
+#endif
 }
 
 template<int K2, int N, bool FP8 = false>
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(kDqT, 2) exl3_dequant_kernel(DqArgs a) {
+#else
 __global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
+#endif
     int i = 0;   // the matrix this tile belongs to (the launch's tiles are one flat list)
     while (i + 1 < a.nm && blockIdx.x >= a.m[i].base + a.m[i].blocks) ++i;
     const DqMat& M = a.m[i];
@@ -2128,12 +2435,17 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     }
     a.nm = nm;
     if (base <= 0) return;
+#if defined(__HIPCC__)
+    const size_t dq_smem = (!FP8 || exl3_is_gfx12_device()) ? kDqSmem32 : kDqSmem;
+#else
+    constexpr size_t dq_smem = kDqSmem;
+#endif
     if (cpu::stq_pair_supported(type)) {   // PAIR1: the same launch, the pair codebook and the pair-major tile order
         switch (cpu::stq_pair_n(type)) {
 #define X(N)                                                                                        \
     case N:                                                                                         \
         set_smem<0, N, FP8>();                                                                      \
-        exl3_dequant_kernel<0, N, FP8><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                   \
+        exl3_dequant_kernel<0, N, FP8><<<(unsigned) base, kDqT, dq_smem, s>>>(a);                   \
         break;
             STQ_PAIR_RATES(X)
 #undef X
@@ -2146,7 +2458,7 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
 #define X(K2)                                                                                 \
     case K2:                                                                                  \
         set_smem<K2, 0, FP8>();                                                               \
-        exl3_dequant_kernel<K2, 0, FP8><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);            \
+        exl3_dequant_kernel<K2, 0, FP8><<<(unsigned) base, kDqT, dq_smem, s>>>(a);            \
         break;
         EXL3_RATES(X)
 #undef X
@@ -2408,7 +2720,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
 #endif
         {
 #if defined(__HIPCC__)
-            if (exl3_is_gfx11_device() && nb % 4 == 0 && (int) cap_entries * (nf / kHad) <= kExl3MidCntCap) {
+            if ((exl3_is_gfx11_device() || exl3_is_gfx12_device()) && nb % 4 == 0 && (int) cap_entries * (nf / kHad) <= kExl3MidCntCap) {
                 Exl3FusedEpilogue ep{ha, nullptr, swiglu_limit};
                 launch_pdl(exl3_pair_rows_v8_dev_kernel<4, 1>, grid, dim3(32 * 4), 0, s, a, ep);
                 fused_mid = true;
@@ -2455,7 +2767,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
 #endif
         {
 #if defined(__HIPCC__)
-            if (exl3_is_gfx11_device() && nb % 4 == 0 && (int) cap_entries * (ne / kHad) <= kExl3OutCntCap) {
+            if ((exl3_is_gfx11_device() || exl3_is_gfx12_device()) && nb % 4 == 0 && (int) cap_entries * (ne / kHad) <= kExl3OutCntCap) {
                 Exl3FusedEpilogue ep{{}, out, 0.f};
                 launch_pdl(exl3_pair_rows_v8_dev_kernel<4, 2>, grid, dim3(32 * 4), 0, s, d, ep);
                 fused_out = true;

@@ -211,7 +211,11 @@ public:
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
-    int solo_max_t() const { return max_t_ < basalt::kernels::kVerifySegMaxT ? max_t_ : basalt::kernels::kVerifySegMaxT; }
+    /// Wide dense GDN (n_embd == 2560) has no tree32 kernel instantiated, so cap it at 16.
+    int solo_max_t() const {
+        const int cap = (g_ != nullptr && g_->n_embd == 2560) ? 16 : basalt::kernels::kVerifySoloMaxT;
+        return max_t_ < cap ? max_t_ : cap;
+    }
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
@@ -736,8 +740,8 @@ private:
     cudaStream_t ple_s2_ = nullptr;  // the value projection's, beside the key's
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr, ev_ple_val_ = nullptr;
     bool ple_side_[2] = {};          // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_)
-    cudaGraphExec_t exec_[9] = {};
-    cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    cudaGraphExec_t exec_[basalt::kernels::kVerifySoloMaxT + 1] = {};
+    cudaGraphExec_t exec_nr_[basalt::kernels::kVerifySoloMaxT + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
 #if defined(BASALT_BACKEND_HIP)
     // On Windows WDDM HIP, hipGraphLaunch on a 1,700+ node graph can block mid-submission waiting for
     // command-buffer space while Layer 0's wait_flag_ge kernel spins for serve_poll() on the host thread.
@@ -748,8 +752,8 @@ private:
 #endif
     cudaGraphExec_t commit_exec_[2] = {};   // the commit by its form: every GDN layer, or the first with the later ones lazy (lazy_on)
     struct SoloGraphs {
-        cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit[2] = {};
-        bool stale[9] = {}, stale_nr[9] = {}, stale_commit[2] = {};   // still pointed at an earlier session
+        cudaGraphExec_t exec[basalt::kernels::kVerifySoloMaxT + 1] = {}, exec_nr[basalt::kernels::kVerifySoloMaxT + 1] = {}, commit[2] = {};
+        bool stale[basalt::kernels::kVerifySoloMaxT + 1] = {}, stale_nr[basalt::kernels::kVerifySoloMaxT + 1] = {}, stale_commit[2] = {};   // still pointed at an earlier session
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
     uint64_t bind_tick_ = 0;
@@ -758,7 +762,7 @@ private:
     // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
     // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
     SessionState* home_ss_ = nullptr;
-    bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_[2] = {};
+    bool stale_[basalt::kernels::kVerifySoloMaxT + 1] = {}, stale_nr_[basalt::kernels::kVerifySoloMaxT + 1] = {}, stale_commit_[2] = {};
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 

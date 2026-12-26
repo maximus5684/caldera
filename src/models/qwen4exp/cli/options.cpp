@@ -186,8 +186,11 @@ bool normalize_speculation_options(Options& o) {
     // --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT / kKvDiskMaxWindowBlocks
+        // MTP draft_from rejects T > kVerifySegMaxT (8), and --kv-disk caps windows at kKvDiskMaxWindowBlocks (8);
+        // wider solo windows require a non-MTP drafter without --kv-disk.
+        o.spec = std::min(o.spec + 2, (!o.mtp.empty() || !o.kv_disk.empty()) ? 8 : 32);
     }
+    if (!o.mtp.empty() && o.spec > 8) o.spec = 8;   // kVerifySegMaxT
     return no_spec;
 }
 

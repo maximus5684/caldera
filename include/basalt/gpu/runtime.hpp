@@ -491,8 +491,35 @@ template <typename T>
 __device__ __forceinline__ T shfl_up_sync(uint64_t mask, T var, unsigned int delta, int width = 32) {
     return ::__shfl_up_sync(mask, var, delta, width);
 }
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+__device__ __forceinline__ uint32_t dpp_xor32(uint32_t bits, int laneMask) {
+    const int x = static_cast<int>(bits);
+    int r;
+    if (laneMask == 1)       r = __builtin_amdgcn_mov_dpp(x, 0xb1, 0xf, 0xf, true);
+    else if (laneMask == 2)  r = __builtin_amdgcn_mov_dpp(x, 0x4e, 0xf, 0xf, true);
+    else if (laneMask == 4)  r = __builtin_amdgcn_mov_dpp(x, 0x164, 0xf, 0xf, true);
+    else                     r = __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, true);
+    asm volatile("" : "+v"(r));
+    return static_cast<uint32_t>(r);
+}
+#endif
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint64_t mask, T var, int laneMask, int width = 32) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+    if (warpSize == 32 && __builtin_constant_p(laneMask) && __builtin_constant_p(width) &&
+        (width == 32 || width == 16 || width == 8 || width == 4 || width == 2) &&
+        laneMask > 0 && laneMask < width &&
+        (laneMask == 1 || laneMask == 2 || laneMask == 4 || laneMask == 16)) {
+        if constexpr (sizeof(T) == 4 && __is_trivially_copyable(T)) {
+            uint32_t bits;
+            __builtin_memcpy(&bits, &var, 4);
+            bits = dpp_xor32(bits, laneMask);
+            T out;
+            __builtin_memcpy(&out, &bits, 4);
+            return out;
+        }
+    }
+#endif
     return ::__shfl_xor_sync(mask, var, laneMask, width);
 }
 __device__ __forceinline__ uint64_t ballot_sync(uint64_t mask, int predicate) {
@@ -510,57 +537,51 @@ __device__ __forceinline__ uint64_t match_any_sync(uint64_t mask, T value) {
 }
 template <typename T>
 __device__ __forceinline__ T reduce_add_sync(uint64_t mask, T value) {
-    (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        value += ::__shfl_xor(value, off, 32);
+        value += shfl_xor_sync(mask, value, off, 32);
     }
     return value;
 }
 template <typename T>
 __device__ __forceinline__ T reduce_max_sync(uint64_t mask, T value) {
-    (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const T other = ::__shfl_xor(value, off, 32);
+        const T other = shfl_xor_sync(mask, value, off, 32);
         value = other > value ? other : value;
     }
     return value;
 }
 template <typename T>
 __device__ __forceinline__ T reduce_min_sync(uint64_t mask, T value) {
-    (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const T other = ::__shfl_xor(value, off, 32);
+        const T other = shfl_xor_sync(mask, value, off, 32);
         value = other < value ? other : value;
     }
     return value;
 }
 template <typename T>
 __device__ __forceinline__ T reduce_and_sync(uint64_t mask, T value) {
-    (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        value &= ::__shfl_xor(value, off, 32);
+        value &= shfl_xor_sync(mask, value, off, 32);
     }
     return value;
 }
 template <typename T>
 __device__ __forceinline__ T reduce_or_sync(uint64_t mask, T value) {
-    (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        value |= ::__shfl_xor(value, off, 32);
+        value |= shfl_xor_sync(mask, value, off, 32);
     }
     return value;
 }
 template <typename T>
 __device__ __forceinline__ T reduce_xor_sync(uint64_t mask, T value) {
-    (void) mask;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        value ^= ::__shfl_xor(value, off, 32);
+        value ^= shfl_xor_sync(mask, value, off, 32);
     }
     return value;
 }

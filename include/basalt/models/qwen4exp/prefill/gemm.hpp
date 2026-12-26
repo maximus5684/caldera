@@ -87,6 +87,15 @@ public:
         int64_t T;
     };
     void fp8_w128_grouped(const Fp8W128GroupItem* items, int n, int64_t N, int64_t K);
+    struct Fp8Q128GroupItem {
+        const uint8_t* Xq;
+        const float* Xs;
+        const uint8_t* W;
+        const float* Ws;
+        float* Y;
+        int64_t T;
+    };
+    void fp8_q_w128_grouped(const Fp8Q128GroupItem* items, int n, int64_t N, int64_t K);
 
     /// W given as native GGUF blocks of `ggml_type`, X in FP16: Q8_0 through `q8_multi`, any other type dequantized
     /// to FP16 in the scratch against X.

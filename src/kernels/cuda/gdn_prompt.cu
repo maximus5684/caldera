@@ -714,7 +714,177 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float (*t
             for (int i = 0; i < 8; ++i) sp[(size_t) i * rs] = st[m][i];
         }
     }
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+#elif defined(BASALT_HIP_GFX103)
+    (void) tmp;
+    constexpr int MT = S / 16;
+    const int d_col = lane & 15;
+    const int d_half = lane >> 4;
+    const int s_off = d_half * 8;
+    const size_t rs = (size_t) HV * S;
+    const float scale = rsqrtf((float) S);
+    const int col = warp * 16 + d_col;
+    const int v_off = head * S + vstart + col;
+
+    float st[MT][8];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) st[m][i] = state[(size_t) (m * 16 + s_off + i) * rs + v_off];
+    }
+
+    const int ch = 2 * HK * S + v_off;
+    const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
+    const float w[4] = {wv.x, wv.y, wv.z, wv.w};
+    float h0 = hist[ch * 3 + 0], h1 = hist[ch * 3 + 1], h2 = hist[ch * 3 + 2];
+
+    auto bf16_round_f32 = [](float x) -> float {
+        return __uint_as_float((uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(x)) << 16);
+    };
+    auto fma_u4 = [](const uint4& v, const float* b, float& acc) {
+        const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float f0 = __uint_as_float((u[k] & 0xFFFFu) << 16);
+            const float f1 = __uint_as_float(u[k] & 0xFFFF0000u);
+            acc = fmaf(f0, b[2 * k], acc);
+            acc = fmaf(f1, b[2 * k + 1], acc);
+        }
+    };
+    auto fma_u4_scalar = [](const uint4& v, float s, float (&dst)[8]) {
+        const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float f0 = __uint_as_float((u[k] & 0xFFFFu) << 16);
+            const float f1 = __uint_as_float(u[k] & 0xFFFF0000u);
+            dst[2 * k] = fmaf(f0, s, dst[2 * k]);
+            dst[2 * k + 1] = fmaf(f1, s, dst[2 * k + 1]);
+        }
+    };
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int slot = chunk % ST;
+        mbar_wait(&sm.full[slot], (chunk / ST) & 1);
+        const Stage<In, DV>& sg = sm.stage[slot];
+        const ControlTile& p = sg.control;
+
+        float pred_loc[8] = {};
+        float hist_loc[8] = {};
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            uint16_t sb_loc[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sb_loc[i] = __bfloat16_as_ushort(__float2bfloat16_rn(st[m][i]));
+            uint32_t sm_u[4], sp_u[4];
+            __builtin_memcpy(sm_u, sb_loc, 16);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sp_u[j] = __shfl_xor_sync(0xffffffffu, sm_u[j], 16);
+            float sb_all[16];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t lo_u = d_half ? sp_u[j] : sm_u[j];
+                const uint32_t hi_u = d_half ? sm_u[j] : sp_u[j];
+                sb_all[2 * j]     = __uint_as_float((lo_u & 0xFFFFu) << 16);
+                sb_all[2 * j + 1] = __uint_as_float(lo_u & 0xFFFF0000u);
+                sb_all[8 + 2 * j]     = __uint_as_float((hi_u & 0xFFFFu) << 16);
+                sb_all[8 + 2 * j + 1] = __uint_as_float(hi_u & 0xFFFF0000u);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = s_off + i;
+                const uint4 k0 = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(row, m * 16));
+                const uint4 k1 = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(row, m * 16 + 8));
+                const uint4 q0 = *reinterpret_cast<const uint4*>(sg.qk.q + vector_index(row, m * 16));
+                const uint4 q1 = *reinterpret_cast<const uint4*>(sg.qk.q + vector_index(row, m * 16 + 8));
+                fma_u4(k0, sb_all, pred_loc[i]);
+                fma_u4(k1, sb_all + 8, pred_loc[i]);
+                fma_u4(q0, sb_all, hist_loc[i]);
+                fma_u4(q1, sb_all + 8, hist_loc[i]);
+            }
+        }
+
+        float r_loc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = s_off + i;
+            auto get_v = [&](int r) -> float {
+                if (r >= 0) return ld1(sg.value + value_index<DV>(r, col));
+                return (r == -3) ? h0 : (r == -2) ? h1 : h2;
+            };
+            const float x0 = get_v(row - 3), x1 = get_v(row - 2), x2 = get_v(row - 1), x3 = get_v(row);
+            const float v = (chunk * CK + row < T) ? conv_silu<In>(x0, x1, x2, x3, w) : 0.0f;
+            r_loc[i] = v - p.prefix[row] * pred_loc[i];
+        }
+        h0 = ld1(sg.value + value_index<DV>(13, col));
+        h1 = ld1(sg.value + value_index<DV>(14, col));
+        h2 = ld1(sg.value + value_index<DV>(15, col));
+
+        float r_all[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, r_loc[i], 16);
+            r_all[i] = d_half ? other : r_loc[i];
+            r_all[8 + i] = d_half ? r_loc[i] : other;
+        }
+
+        float d_loc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = s_off + i;
+            float acc = 0.0f;
+            const float* srow = p.solve + row * CK;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (c <= row) acc = fmaf(srow[c], r_all[c], acc);
+            }
+            d_loc[i] = acc;
+        }
+
+        float d_all[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, d_loc[i], 16);
+            d_all[i] = d_half ? other : d_loc[i];
+            d_all[8 + i] = d_half ? d_loc[i] : other;
+        }
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = s_off + i;
+            float out = p.prefix[row] * hist_loc[i];
+            const float* mrow = p.mqk + row * CK;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (c <= row) out = fmaf(mrow[c], d_all[c], out);
+            }
+            const int t0 = chunk * CK + row;
+            if (t0 < T) y[((int64_t) t0 * HV + head) * S + vstart + col] = __float2bfloat16_rn(out * scale);
+        }
+
+        float db[16];
+#pragma unroll
+        for (int row = 0; row < 16; ++row) db[row] = bf16_round_f32(d_all[row] * p.suffix[row]);
+        const float decay = p.prefix[CK - 1];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) st[m][i] *= decay;
+            const int c_off = m * 16 + s_off;
+#pragma unroll
+            for (int row = 0; row < 16; ++row) {
+                const uint4 kv = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(row, c_off));
+                fma_u4_scalar(kv, db[row], st[m]);
+            }
+        }
+        __syncwarp();
+        if (lane == 0) mbar_arrive(&sm.empty[slot]);
+    }
+
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) state[(size_t) (m * 16 + s_off + i) * rs + v_off] = st[m][i];
+    }
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     (void) tmp;
     using v16bf16 = __bf16 __attribute__((ext_vector_type(16)));
     using v8f32   = float  __attribute__((ext_vector_type(8)));
@@ -1179,24 +1349,63 @@ __global__ void __launch_bounds__((DV / 16) * 32, 4) gdn_chunk_coop_gfx12_kernel
         asm volatile("" ::: "memory");
     };
 
+    constexpr int NQ_U4 = (int) (sizeof(QkTile) / 16 + NTH_C - 1) / NTH_C;
+    constexpr int NC_U4 = (int) (sizeof(ControlTile) / 16 + NTH_C - 1) / NTH_C;
+    constexpr int NV_U4 = (CK * PER_ROW + NTH_C - 1) / NTH_C;
+    auto prefetch_chunk = [&](int ch, uint4 (&qr)[NQ_U4], uint4 (&cr)[NC_U4], uint4 (&vr)[NV_U4]) {
+        const uint4* qs = reinterpret_cast<const uint4*>(qsrc + ch);
+#pragma unroll
+        for (int k = 0; k < NQ_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(QkTile) / 16)) qr[k] = __ldg(qs + i);
+        }
+        const uint4* cs = reinterpret_cast<const uint4*>(csrc + ch);
+#pragma unroll
+        for (int k = 0; k < NC_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(ControlTile) / 16)) cr[k] = __ldg(cs + i);
+        }
+#pragma unroll
+        for (int k = 0; k < NV_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < CK * PER_ROW) {
+                const int row = i / PER_ROW, c_el = (i % PER_ROW) * EL, t_idx = ch * CK + row;
+                vr[k] = (t_idx < T) ? __ldg(reinterpret_cast<const uint4*>(vsrc + (int64_t) t_idx * C + c_el))
+                                    : make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+    auto store_chunk = [&](const uint4 (&qr)[NQ_U4], const uint4 (&cr)[NC_U4], const uint4 (&vr)[NV_U4]) {
+        uint4* qd = reinterpret_cast<uint4*>(&sg.qk);
+#pragma unroll
+        for (int k = 0; k < NQ_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(QkTile) / 16)) qd[i] = qr[k];
+        }
+        uint4* cd = reinterpret_cast<uint4*>(&sg.control);
+#pragma unroll
+        for (int k = 0; k < NC_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(ControlTile) / 16)) cd[i] = cr[k];
+        }
+#pragma unroll
+        for (int k = 0; k < NV_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < CK * PER_ROW) {
+                const int row = i / PER_ROW, c_el = (i % PER_ROW) * EL;
+                *reinterpret_cast<uint4*>(sg.value + value_index<DV>(row, c_el)) = vr[k];
+            }
+        }
+    };
+
+    uint4 q_reg[NQ_U4], c_reg[NC_U4], v_reg[NV_U4];
+    if (chunks > 0) prefetch_chunk(0, q_reg, c_reg, v_reg);
+
     for (int chunk = 0; chunk < chunks; ++chunk) {
         if (chunk > 0) lds_sync();
-        const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
-        uint4* qd = reinterpret_cast<uint4*>(&sg.qk);
-#pragma unroll 1
-        for (int i = tid; i < (int) (sizeof(QkTile) / 16); i += NTH_C) qd[i] = __ldg(qs + i);
-        const uint4* cs = reinterpret_cast<const uint4*>(csrc + chunk);
-        uint4* cd = reinterpret_cast<uint4*>(&sg.control);
-#pragma unroll 1
-        for (int i = tid; i < (int) (sizeof(ControlTile) / 16); i += NTH_C) cd[i] = __ldg(cs + i);
-#pragma unroll 1
-        for (int i = tid; i < CK * PER_ROW; i += NTH_C) {
-            const int row = i / PER_ROW, c_el = (i % PER_ROW) * EL, t_idx = chunk * CK + row;
-            uint4* dst = reinterpret_cast<uint4*>(sg.value + value_index<DV>(row, c_el));
-            *dst = (t_idx < T) ? __ldg(reinterpret_cast<const uint4*>(vsrc + (int64_t) t_idx * C + c_el))
-                               : make_uint4(0, 0, 0, 0);
-        }
+        store_chunk(q_reg, c_reg, v_reg);
         lds_sync();
+        if (chunk + 1 < chunks) prefetch_chunk(chunk + 1, q_reg, c_reg, v_reg);
 
         int d_col_l = d_col, d_half_l = d_half, col_l = col;
         asm("" : "+v"(d_col_l), "+v"(d_half_l), "+v"(col_l));
@@ -1272,15 +1481,16 @@ __global__ void __launch_bounds__((DV / 16) * 32, 4) gdn_chunk_coop_gfx12_kernel
         }
 
         float d_loc[8];
-#pragma unroll 1
+#pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int row = d_half_l + 2 * i;
+            const float4* s4 = reinterpret_cast<const float4*>(p.solve + row * CK);
+            const float4 s0 = s4[0], s1 = s4[1], s2 = s4[2], s3 = s4[3];
             float acc = 0.0f;
-            const float* srow = p.solve + row * CK;
-#pragma unroll
-            for (int c = 0; c < 16; ++c) {
-                if (c <= row) acc = fmaf(srow[c], tc[c], acc);
-            }
+            acc = fmaf(s0.x, tc[0], acc);  acc = fmaf(s0.y, tc[1], acc);  acc = fmaf(s0.z, tc[2], acc);  acc = fmaf(s0.w, tc[3], acc);
+            acc = fmaf(s1.x, tc[4], acc);  acc = fmaf(s1.y, tc[5], acc);  acc = fmaf(s1.z, tc[6], acc);  acc = fmaf(s1.w, tc[7], acc);
+            acc = fmaf(s2.x, tc[8], acc);  acc = fmaf(s2.y, tc[9], acc);  acc = fmaf(s2.z, tc[10], acc); acc = fmaf(s2.w, tc[11], acc);
+            acc = fmaf(s3.x, tc[12], acc); acc = fmaf(s3.y, tc[13], acc); acc = fmaf(s3.z, tc[14], acc); acc = fmaf(s3.w, tc[15], acc);
             d_loc[i] = acc;
         }
 
@@ -1294,11 +1504,12 @@ __global__ void __launch_bounds__((DV / 16) * 32, 4) gdn_chunk_coop_gfx12_kernel
         for (int i = 0; i < 8; ++i) {
             const int row = d_half_l + 2 * i;
             float out = p.prefix[row] * hist_acc[i];
-            const float* mrow = p.mqk + row * CK;
-#pragma unroll
-            for (int c = 0; c < 16; ++c) {
-                if (c <= row) out = fmaf(mrow[c], tc[c], out);
-            }
+            const float4* m4 = reinterpret_cast<const float4*>(p.mqk + row * CK);
+            const float4 m0 = m4[0], m1 = m4[1], m2 = m4[2], m3 = m4[3];
+            out = fmaf(m0.x, tc[0], out);  out = fmaf(m0.y, tc[1], out);  out = fmaf(m0.z, tc[2], out);  out = fmaf(m0.w, tc[3], out);
+            out = fmaf(m1.x, tc[4], out);  out = fmaf(m1.y, tc[5], out);  out = fmaf(m1.z, tc[6], out);  out = fmaf(m1.w, tc[7], out);
+            out = fmaf(m2.x, tc[8], out);  out = fmaf(m2.y, tc[9], out);  out = fmaf(m2.z, tc[10], out); out = fmaf(m2.w, tc[11], out);
+            out = fmaf(m3.x, tc[12], out); out = fmaf(m3.y, tc[13], out); out = fmaf(m3.z, tc[14], out); out = fmaf(m3.w, tc[15], out);
             const int t0 = chunk * CK + row;
             if (t0 < T) y[((int64_t) t0 * HV + head) * S + vstart + col_l] = __float2bfloat16_rn(out * scale);
             __builtin_amdgcn_sched_barrier(0);
@@ -1365,6 +1576,251 @@ __global__ void __launch_bounds__((DV / 16) * 32, 4) gdn_chunk_coop_gfx12_kernel
             for (int i = 0; i < 8; ++i) sp[(size_t) (2 * i) * rs] = st[m][i];
             __builtin_amdgcn_sched_barrier(0);
         }
+    }
+#elif defined(BASALT_HIP_GFX103)
+    constexpr int NC = DV / 16;
+    constexpr int NTH_C = NC * 32;
+    constexpr int MT = S / 16;
+    constexpr int C = conv_channels<HV>();
+    constexpr int PER_ROW = DV * (int) sizeof(In) / 16;
+    constexpr int EL = 16 / (int) sizeof(In);
+    extern __shared__ __align__(16) unsigned char backing[];
+    auto& sg = *reinterpret_cast<Stage<In, DV>*>(backing);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int d_col = lane & 15;
+    const int d_half = lane >> 4;
+    const int s_off = d_half * 8;
+    const int head = blockIdx.x / (S / DV), vstart = (blockIdx.x % (S / DV)) * DV;
+    const int chunks = (T + CK - 1) / CK;
+    const size_t rs = (size_t) HV * S;
+    const float scale = rsqrtf((float) S);
+    const int col = warp * 16 + d_col;
+    const int v_off = head * S + vstart + col;
+
+    float st[MT][8];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float* sp = state + (size_t) (m * 16 + s_off) * rs + v_off;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) st[m][i] = sp[(size_t) i * rs];
+    }
+
+    const int ch = 2 * HK * S + v_off;
+    const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
+    const float w[4] = {wv.x, wv.y, wv.z, wv.w};
+    float h0 = hist[ch * 3 + 0], h1 = hist[ch * 3 + 1], h2 = hist[ch * 3 + 2];
+
+    const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
+    const Control* csrc = ctl + (int64_t) head * chunks;
+    const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
+    const ControlTile& p = sg.control;
+
+    auto lds_sync = []() {
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        if constexpr (NC > 1) __builtin_amdgcn_s_barrier();
+        asm volatile("" ::: "memory");
+    };
+
+    constexpr int NQ_U4 = (int) (sizeof(QkTile) / 16 + NTH_C - 1) / NTH_C;
+    constexpr int NC_U4 = (int) (sizeof(ControlTile) / 16 + NTH_C - 1) / NTH_C;
+    constexpr int NV_U4 = (CK * PER_ROW + NTH_C - 1) / NTH_C;
+    auto prefetch_chunk = [&](int c_idx, uint4 (&qr)[NQ_U4], uint4 (&cr)[NC_U4], uint4 (&vr)[NV_U4]) {
+        const uint4* qs = reinterpret_cast<const uint4*>(qsrc + c_idx);
+#pragma unroll
+        for (int k = 0; k < NQ_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(QkTile) / 16)) qr[k] = __ldg(qs + i);
+        }
+        const uint4* cs = reinterpret_cast<const uint4*>(csrc + c_idx);
+#pragma unroll
+        for (int k = 0; k < NC_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(ControlTile) / 16)) cr[k] = __ldg(cs + i);
+        }
+#pragma unroll
+        for (int k = 0; k < NV_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < CK * PER_ROW) {
+                const int row = i / PER_ROW, c_el = (i % PER_ROW) * EL, t_idx = c_idx * CK + row;
+                vr[k] = (t_idx < T) ? __ldg(reinterpret_cast<const uint4*>(vsrc + (int64_t) t_idx * C + c_el))
+                                    : make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+    auto store_chunk = [&](const uint4 (&qr)[NQ_U4], const uint4 (&cr)[NC_U4], const uint4 (&vr)[NV_U4]) {
+        uint4* qd = reinterpret_cast<uint4*>(&sg.qk);
+#pragma unroll
+        for (int k = 0; k < NQ_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(QkTile) / 16)) qd[i] = qr[k];
+        }
+        uint4* cd = reinterpret_cast<uint4*>(&sg.control);
+#pragma unroll
+        for (int k = 0; k < NC_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < (int) (sizeof(ControlTile) / 16)) cd[i] = cr[k];
+        }
+#pragma unroll
+        for (int k = 0; k < NV_U4; ++k) {
+            const int i = tid + k * NTH_C;
+            if (i < CK * PER_ROW) {
+                const int row = i / PER_ROW, c_el = (i % PER_ROW) * EL;
+                *reinterpret_cast<uint4*>(sg.value + value_index<DV>(row, c_el)) = vr[k];
+            }
+        }
+    };
+
+    auto bf16_round_f32 = [](float x) -> float {
+        return __uint_as_float((uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(x)) << 16);
+    };
+    auto fma_u4 = [](const uint4& v, const float* b, float& acc) {
+        const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float f0 = __uint_as_float((u[k] & 0xFFFFu) << 16);
+            const float f1 = __uint_as_float(u[k] & 0xFFFF0000u);
+            acc = fmaf(f0, b[2 * k], acc);
+            acc = fmaf(f1, b[2 * k + 1], acc);
+        }
+    };
+    auto fma_u4_scalar = [](const uint4& v, float s, float (&dst)[8]) {
+        const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float f0 = __uint_as_float((u[k] & 0xFFFFu) << 16);
+            const float f1 = __uint_as_float(u[k] & 0xFFFF0000u);
+            dst[2 * k] = fmaf(f0, s, dst[2 * k]);
+            dst[2 * k + 1] = fmaf(f1, s, dst[2 * k + 1]);
+        }
+    };
+
+    uint4 q_reg[NQ_U4], c_reg[NC_U4], v_reg[NV_U4];
+    if (chunks > 0) prefetch_chunk(0, q_reg, c_reg, v_reg);
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        if (chunk > 0) lds_sync();
+        store_chunk(q_reg, c_reg, v_reg);
+        lds_sync();
+        if (chunk + 1 < chunks) prefetch_chunk(chunk + 1, q_reg, c_reg, v_reg);
+
+        float pred_loc[8] = {};
+        float hist_loc[8] = {};
+#pragma unroll 1
+        for (int m = 0; m < MT; ++m) {
+            uint16_t sb_loc[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sb_loc[i] = __bfloat16_as_ushort(__float2bfloat16_rn(st[m][i]));
+            uint32_t sm_u[4], sp_u[4];
+            __builtin_memcpy(sm_u, sb_loc, 16);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sp_u[j] = __shfl_xor_sync(0xffffffffu, sm_u[j], 16);
+            float sb_all[16];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t lo_u = d_half ? sp_u[j] : sm_u[j];
+                const uint32_t hi_u = d_half ? sm_u[j] : sp_u[j];
+                sb_all[2 * j]     = __uint_as_float((lo_u & 0xFFFFu) << 16);
+                sb_all[2 * j + 1] = __uint_as_float(lo_u & 0xFFFF0000u);
+                sb_all[8 + 2 * j]     = __uint_as_float((hi_u & 0xFFFFu) << 16);
+                sb_all[8 + 2 * j + 1] = __uint_as_float(hi_u & 0xFFFF0000u);
+            }
+#pragma unroll 2
+            for (int i = 0; i < 8; ++i) {
+                const int row = s_off + i;
+                const uint4 k0 = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(row, m * 16));
+                const uint4 k1 = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(row, m * 16 + 8));
+                const uint4 q0 = *reinterpret_cast<const uint4*>(sg.qk.q + vector_index(row, m * 16));
+                const uint4 q1 = *reinterpret_cast<const uint4*>(sg.qk.q + vector_index(row, m * 16 + 8));
+                fma_u4(k0, sb_all, pred_loc[i]);
+                fma_u4(k1, sb_all + 8, pred_loc[i]);
+                fma_u4(q0, sb_all, hist_loc[i]);
+                fma_u4(q1, sb_all + 8, hist_loc[i]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+
+        float r_loc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = s_off + i;
+            auto get_v = [&](int r) -> float {
+                if (r >= 0) return ld1(sg.value + value_index<DV>(r, col));
+                return (r == -3) ? h0 : (r == -2) ? h1 : h2;
+            };
+            const float x0 = get_v(row - 3), x1 = get_v(row - 2), x2 = get_v(row - 1), x3 = get_v(row);
+            const float v = (chunk * CK + row < T) ? conv_silu<In>(x0, x1, x2, x3, w) : 0.0f;
+            r_loc[i] = v - p.prefix[row] * pred_loc[i];
+        }
+        h0 = ld1(sg.value + value_index<DV>(13, col));
+        h1 = ld1(sg.value + value_index<DV>(14, col));
+        h2 = ld1(sg.value + value_index<DV>(15, col));
+
+        float r_all[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, r_loc[i], 16);
+            r_all[i] = d_half ? other : r_loc[i];
+            r_all[8 + i] = d_half ? r_loc[i] : other;
+        }
+
+        float d_loc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = s_off + i;
+            float acc = 0.0f;
+            const float* srow = p.solve + row * CK;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (c <= row) acc = fmaf(srow[c], r_all[c], acc);
+            }
+            d_loc[i] = acc;
+        }
+
+        float d_all[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, d_loc[i], 16);
+            d_all[i] = d_half ? other : d_loc[i];
+            d_all[8 + i] = d_half ? d_loc[i] : other;
+        }
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = s_off + i;
+            float out = p.prefix[row] * hist_loc[i];
+            const float* mrow = p.mqk + row * CK;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (c <= row) out = fmaf(mrow[c], d_all[c], out);
+            }
+            const int t0 = chunk * CK + row;
+            if (t0 < T) y[((int64_t) t0 * HV + head) * S + vstart + col] = __float2bfloat16_rn(out * scale);
+        }
+
+        float db[16];
+#pragma unroll
+        for (int row = 0; row < 16; ++row) db[row] = bf16_round_f32(d_all[row] * p.suffix[row]);
+        const float decay = p.prefix[CK - 1];
+#pragma unroll 1
+        for (int m = 0; m < MT; ++m) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) st[m][i] *= decay;
+            const int c_off = m * 16 + s_off;
+#pragma unroll 2
+            for (int row = 0; row < 16; ++row) {
+                const uint4 kv = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(row, c_off));
+                fma_u4_scalar(kv, db[row], st[m]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) state[(size_t) (m * 16 + s_off + i) * rs + v_off] = st[m][i];
     }
 #else
     (void) state; (void) hist; (void) qkv; (void) conv_w; (void) qk; (void) ctl; (void) y; (void) T;
@@ -1589,7 +2045,7 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
             int maj = 0, min = 0;
             (void) cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
             (void) cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
-            g12 = (maj == 12 || maj == 11) ? 2 : ((maj == 10 && min >= 3) ? 1 : -1);
+            g12 = (maj == 12 || maj == 11 || (maj == 10 && min >= 3)) ? 2 : -1;
             is_g12[dev].store(g12, std::memory_order_relaxed);
         }
         if (g12 == 2) {

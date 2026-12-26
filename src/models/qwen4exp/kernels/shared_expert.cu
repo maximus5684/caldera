@@ -115,6 +115,8 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
         const float* gate, const float* up, const float* g, float* __restrict__ out,
         int n_in, int n_out) {
     extern __shared__ HipShQ81Block sh_xs[];
+    int8_t* const sh_qs = reinterpret_cast<int8_t*>(sh_xs);
+    float* const sh_d = reinterpret_cast<float*>(sh_qs + (size_t) NC * (n_in / 32) * 32);
     const int lane = threadIdx.x & 31;
     const int warp = int(threadIdx.x >> 5);
     const int row = int(blockIdx.x) * 4 + warp;
@@ -130,6 +132,65 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
 
+    if (steps == 1) {
+        uint4 wq0;
+        if (b < nb) {
+#if defined(BASALT_HIP_GFX11)
+            using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+            const v4u32 pv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(wr));
+            wq0 = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+#else
+            wq0 = *reinterpret_cast<const uint4*>(wr);
+#endif
+        }
+        pdl_launch_dependents();
+        pdl_wait();
+        constexpr int U = 4;
+        for (int j0 = warp; j0 < NC * nb; j0 += 4 * U) {
+            float gv[U], uv[U];
+#pragma unroll
+            for (int t = 0; t < U; ++t) {
+                const int j = j0 + 4 * t;
+                if (j < NC * nb) {
+                    gv[t] = gate[j * 32 + lane];
+                    uv[t] = up[j * 32 + lane];
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < U; ++t) {
+                const int j = j0 + 4 * t;
+                if (j < NC * nb) {
+                    const float gi = gv[t];
+                    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), uv[t]);
+                    float amax = fabsf(xi);
+#pragma unroll
+                    for (int mask = 16; mask; mask >>= 1) {
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+                    }
+                    const float d_raw = isfinite(amax / 127.0f) ? (amax / 127.0f) : 0.0f;
+                    const float d = __half2float(__float2half(d_raw));
+                    const float inv = d_raw > 0.0f ? (127.0f / amax) : 0.0f;
+                    int q = __float2int_rn(xi * inv);
+                    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+                    sh_qs[(size_t) j * 32 + lane] = (int8_t) (d_raw > 0.0f ? q : 0);
+                    if (lane == 0) sh_d[j] = d;
+                }
+            }
+        }
+        __syncthreads();
+        if (b < nb) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const size_t idx = (size_t) c * nb + b;
+                const int4 u = *reinterpret_cast<const int4*>(sh_qs + idx * 32 + 16 * h);
+                const int v = DP4A(int(wq0.x), u.x,
+                              DP4A(int(wq0.y), u.y,
+                              DP4A(int(wq0.z), u.z,
+                              DP4A(int(wq0.w), u.w, 0))));
+                acc[c] = fmaf(sh_d[idx], float(v), acc[c]);
+            }
+        }
+    } else {
     constexpr int B = 8;
     for (int s0 = 0; s0 < steps; s0 += B) {
         uint4 wq[B];
@@ -167,21 +228,17 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
                         const float gi = gv[t];
                         const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), uv[t]);
                         float amax = fabsf(xi);
-                        float sum = xi;
 #pragma unroll
                         for (int mask = 16; mask; mask >>= 1) {
                             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
-                            sum += __shfl_xor_sync(0xffffffffu, sum, mask);
                         }
-                        const float d = isfinite(amax / 127.0f) ? (amax / 127.0f) : 0.0f;
-                        const float inv = d > 0.0f ? (127.0f / amax) : 0.0f;
+                        const float d_raw = isfinite(amax / 127.0f) ? (amax / 127.0f) : 0.0f;
+                        const float d = __half2float(__float2half(d_raw));
+                        const float inv = d_raw > 0.0f ? (127.0f / amax) : 0.0f;
                         int q = __float2int_rn(xi * inv);
                         q = q < -127 ? -127 : (q > 127 ? 127 : q);
-                        sh_xs[j].qs[lane] = (int8_t) (d > 0.0f ? q : 0);
-                        if (lane == 0) {
-                            const float sv = isfinite(sum) ? sum : 0.0f;
-                            sh_xs[j].ds = __halves2half2(__float2half(d), __float2half(sv));
-                        }
+                        sh_qs[(size_t) j * 32 + lane] = (int8_t) (d_raw > 0.0f ? q : 0);
+                        if (lane == 0) sh_d[j] = d;
                     }
                 }
             }
@@ -195,17 +252,18 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 if (active) {
-                    const HipShQ81Block* xb = sh_xs + (size_t) c * nb + kb;
-                    const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
-                    const int v = DP4A(int(wq[i].x), u[0],
-                                  DP4A(int(wq[i].y), u[1],
-                                  DP4A(int(wq[i].z), u[2],
-                                  DP4A(int(wq[i].w), u[3], 0))));
-                    const float dx = __low2float(xb->ds);
+                    const size_t idx = (size_t) c * nb + kb;
+                    const int4 u = *reinterpret_cast<const int4*>(sh_qs + idx * 32 + 16 * h);
+                    const int v = DP4A(int(wq[i].x), u.x,
+                                  DP4A(int(wq[i].y), u.y,
+                                  DP4A(int(wq[i].z), u.z,
+                                  DP4A(int(wq[i].w), u.w, 0))));
+                    const float dx = sh_d[idx];
                     acc[c] = fmaf(dx, float(v), acc[c]);
                 }
             }
         }
+    }
     }
 
     const float sc = valid ? __ldg(scales + row) : 0.0f;
@@ -231,12 +289,181 @@ bool hip_i8row_swiglu_down_scale_ok(const NativeSharedWeights& nw, int n_ff, int
     return (size_t) n_tok * ((size_t) n_ff / 32) * sizeof(HipShQ81Block) <= 48 * 1024;
 }
 
+__device__ float g_hip_shexp_h[8192];
+
+template<int NC>
+__global__ void __launch_bounds__(128) hip_swiglu_q8_kernel(
+        const float* __restrict__ gate, const float* __restrict__ up,
+        int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int warp = int(threadIdx.x >> 5);
+    const int j = int(blockIdx.x) * 4 + warp;
+    const int nb = n_in / 32;
+    const int total = NC * nb;
+    pdl_launch_dependents();
+    pdl_wait();
+    if (j >= total) return;
+    int8_t* const g_qs = reinterpret_cast<int8_t*>(g_hip_shexp_h);
+    float* const g_d = reinterpret_cast<float*>(g_qs + (size_t) total * 32);
+    const float gi = gate[(size_t) j * 32 + lane];
+    const float ui = up[(size_t) j * 32 + lane];
+    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), ui);
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+    }
+    const float d_raw = isfinite(amax / 127.0f) ? (amax / 127.0f) : 0.0f;
+    const float d = __half2float(__float2half(d_raw));
+    const float inv = d_raw > 0.0f ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(xi * inv);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    g_qs[(size_t) j * 32 + lane] = (int8_t) (d_raw > 0.0f ? q : 0);
+    if (lane == 0) g_d[j] = d;
+}
+
+template<int NC>
+__global__ void __launch_bounds__(128) hip_i8row_down_q8_scale_kernel(
+        const int8_t* __restrict__ w, const float* __restrict__ scales,
+        const float* __restrict__ g, float* __restrict__ out,
+        int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    const int warp = int(threadIdx.x >> 5);
+    const int row = int(blockIdx.x) * 4 + warp;
+    const int nb = n_in / 32;
+    const int steps = (n_in + 511) / 512;
+    const bool valid = row < n_out;
+    const int r = valid ? row : n_out - 1;
+    const uint8_t* wr = reinterpret_cast<const uint8_t*>(w + (size_t) r * n_in) + 16 * lane;
+    const int b = lane >> 1;
+    const int h = lane & 1;
+
+    const int8_t* const g_qs = reinterpret_cast<const int8_t*>(g_hip_shexp_h);
+    const float* const g_d = reinterpret_cast<const float*>(g_qs + (size_t) NC * nb * 32);
+
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+    if (steps == 1) {
+        uint4 wq0;
+        if (b < nb) {
+#if defined(BASALT_HIP_GFX11)
+            using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+            const v4u32 pv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(wr));
+            wq0 = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+#else
+            wq0 = *reinterpret_cast<const uint4*>(wr);
+#endif
+        }
+        pdl_wait();
+        if (b < nb) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const size_t idx = (size_t) c * nb + b;
+                const int4 u = *reinterpret_cast<const int4*>(g_qs + idx * 32 + 16 * h);
+                const int v = DP4A(int(wq0.x), u.x,
+                              DP4A(int(wq0.y), u.y,
+                              DP4A(int(wq0.z), u.z,
+                              DP4A(int(wq0.w), u.w, 0))));
+                acc[c] = fmaf(g_d[idx], float(v), acc[c]);
+            }
+        }
+    } else {
+        constexpr int B = 8;
+        for (int s0 = 0; s0 < steps; s0 += B) {
+            uint4 wq[B];
+#pragma unroll
+            for (int i = 0; i < B; ++i) {
+                if (s0 + i < steps && (s0 + i) * 16 + b < nb) {
+#if defined(BASALT_HIP_GFX11)
+                    using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+                    const v4u32 pv = __builtin_nontemporal_load(
+                        reinterpret_cast<const v4u32*>(wr + (size_t) (s0 + i) * 512));
+                    wq[i] = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+#else
+                    wq[i] = *reinterpret_cast<const uint4*>(wr + (size_t) (s0 + i) * 512);
+#endif
+                }
+            }
+            if (s0 == 0) pdl_wait();
+#pragma unroll
+            for (int i = 0; i < B; ++i) {
+                if (s0 + i >= steps) break;
+                const int kb = (s0 + i) * 16 + b;
+                const bool active = kb < nb;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    if (active) {
+                        const size_t idx = (size_t) c * nb + kb;
+                        const int4 u = *reinterpret_cast<const int4*>(g_qs + idx * 32 + 16 * h);
+                        const int v = DP4A(int(wq[i].x), u.x,
+                                      DP4A(int(wq[i].y), u.y,
+                                      DP4A(int(wq[i].z), u.z,
+                                      DP4A(int(wq[i].w), u.w, 0))));
+                        acc[c] = fmaf(g_d[idx], float(v), acc[c]);
+                    }
+                }
+            }
+        }
+    }
+
+    const float sc = valid ? __ldg(scales + row) : 0.0f;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float a = acc[c];
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 1));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 2));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 4));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 8));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 16));
+        if (lane == 0 && valid) {
+            const float gt = __fdividef(1.0f, 1.0f + __expf(-g[c]));
+            out[(size_t) c * n_out + row] = (a * sc) * gt;
+        }
+    }
+}
+
 void launch_hip_i8row_swiglu_down_scale(const NativeSharedWeights& nw, const float* gate, const float* up,
                                         const float* g, float* out, int n_ff, int n_embd, int n_tok, cudaStream_t cs) {
     const auto* w = static_cast<const int8_t*>(nw.down_data);
     const auto* scales = reinterpret_cast<const float*>(w + (size_t) n_embd * n_ff);
     const dim3 grid(unsigned((n_embd + 3) / 4));
     const size_t smem = (size_t) n_tok * ((size_t) n_ff / 32) * sizeof(HipShQ81Block);
+    if (n_tok >= 2 && n_tok <= 8 && smem <= sizeof(g_hip_shexp_h)) {
+        const dim3 qgrid(unsigned((n_tok * (n_ff / 32) + 3) / 4));
+        switch (n_tok) {
+        case 2:
+            launch_pdl(hip_swiglu_q8_kernel<2>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<2>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 3:
+            launch_pdl(hip_swiglu_q8_kernel<3>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<3>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 4:
+            launch_pdl(hip_swiglu_q8_kernel<4>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<4>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 5:
+            launch_pdl(hip_swiglu_q8_kernel<5>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<5>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 6:
+            launch_pdl(hip_swiglu_q8_kernel<6>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<6>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 7:
+            launch_pdl(hip_swiglu_q8_kernel<7>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<7>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 8:
+            launch_pdl(hip_swiglu_q8_kernel<8>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<8>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        default: break;
+        }
+    }
     switch (n_tok) {
     case 1: launch_pdl(hip_i8row_swiglu_down_scale_kernel<1>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
     case 2: launch_pdl(hip_i8row_swiglu_down_scale_kernel<2>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
@@ -251,7 +478,6 @@ void launch_hip_i8row_swiglu_down_scale(const NativeSharedWeights& nw, const flo
 
 __device__ unsigned g_hip_shexp_done = 0u;
 __device__ unsigned g_hip_shexp_exit = 0u;
-__device__ float g_hip_shexp_h[8192];
 
 static bool hip_shexp_is_gfx11() {
     static int cached[64] = {};

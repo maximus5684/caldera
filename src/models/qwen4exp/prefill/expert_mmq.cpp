@@ -1,3 +1,5 @@
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include <cstring>
 #include "experts.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -47,7 +49,38 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
             else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
         }
     } else {
-        gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
+        m.fp8_acts = false;
+#if defined(BASALT_BACKEND_HIP)
+        if (m.Xs_q != nullptr && m.Hh_q != nullptr && lay.native && (N % 128) == 0 && (FF % 128) == 0) {
+            static int cached_dev = -1;
+            static bool cached_g12 = false;
+            int dev = 0; (void) cudaGetDevice(&dev);
+            if (dev != cached_dev) {
+                hipDeviceProp_t prop{};
+                cached_g12 = (hipGetDeviceProperties(&prop, dev) == hipSuccess) &&
+                             (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+                cached_dev = dev;
+            }
+            if (cached_g12) {
+                bool all_fp8 = true;
+                for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                    const int gt = lay.gu_type(l, e);
+                    const int dt = lay.d_type(l, e);
+                    if ((!basalt::kernels::cpu::exl3_supported(gt) && !basalt::kernels::cpu::stq_pair_supported(gt)) ||
+                        (!basalt::kernels::cpu::exl3_supported(dt) && !basalt::kernels::cpu::stq_pair_supported(dt))) {
+                        all_fp8 = false;
+                        break;
+                    }
+                }
+                if (all_fp8) {
+                    gather_rows16_fp8(m.mixed_h, m.src_dev, m.Xs_q, m.Xs_s, T * K, N, m.cs);
+                    m.fp8_acts = true;
+                }
+            }
+        }
+#endif
+        if (!m.fp8_acts)
+            gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
     }
     // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
 }

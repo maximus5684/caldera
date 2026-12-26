@@ -367,6 +367,8 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
     a.take<float>(mb.gu, ok);
     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
+    if (mp.fallback && (N % 128) == 0) { a.take<uint8_t>(T * K * N, ok); a.take<float>(T * K * (N / 128), ok); }
+    if (mp.fallback && (FF % 128) == 0) { a.take<uint8_t>(T * K * FF, ok); a.take<float>(T * K * (FF / 128), ok); }
     a.take<float>(dm_floats(T, fp4_fused), ok); a.take<uint16_t>(T * SFF, ok);
     a.take<uint16_t>(T * SFF, ok); a.take<uint16_t>(T * N, ok); a.take<float>(T, ok);
     if (mp.any || mp.mx8_any) {
@@ -484,6 +486,10 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
         m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
+        m.Xs_q = (mp.fallback && (N % 128) == 0) ? c.take<uint8_t>(T * K * N, ok) : nullptr;
+        m.Xs_s = (mp.fallback && (N % 128) == 0) ? c.take<float>(T * K * (N / 128), ok) : nullptr;
+        m.Hh_q = (mp.fallback && (FF % 128) == 0) ? c.take<uint8_t>(T * K * FF, ok) : nullptr;
+        m.Hh_s = (mp.fallback && (FF % 128) == 0) ? c.take<float>(T * K * (FF / 128), ok) : nullptr;
         m.Dm = c.take<float>(dm_floats(T, fp4_fz), ok);
         m.sgate = c.take<uint16_t>(T * SFF, ok); m.sup = c.take<uint16_t>(T * SFF, ok);
         m.shared = c.take<uint16_t>(T * N, ok); m.sg = c.take<float>(T, ok);

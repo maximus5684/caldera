@@ -84,6 +84,9 @@ struct Prefill::Impl {
     uint16_t *shared = nullptr, *sgate = nullptr, *sup = nullptr;   // BF16 rows
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
     uint16_t *Xs = nullptr, *Hh = nullptr;
+    uint8_t *Xs_q = nullptr, *Hh_q = nullptr;
+    float *Xs_s = nullptr, *Hh_s = nullptr;
+    bool fp8_acts = false;
     // MMQ: the activations quantized per layer, H in FP32 and its group's quantized rows, the identity
     // row map, the group bounds, the group buffers of gathered experts
     void *Xq = nullptr, *Hq = nullptr;

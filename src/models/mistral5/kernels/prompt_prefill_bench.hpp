@@ -170,6 +170,7 @@ inline void run_prompt_prefill_bench() {
         up.blocks = mx::max_blocks_w4(pairs, kNE);
         up.ids = tok;
         up.w_mxfp4 = true;
+        up.prefer_w4_wmma = kH == 768 && kF == 4096;
         up.relu2_act = xq_h;
         up.relu2_rows = pairs;
         up.relu2_cap = kCap;
@@ -191,6 +192,7 @@ inline void run_prompt_prefill_bench() {
         dn.dst = d_out;
         dn.ld_dst = kH;
         dn.w_mxfp4 = true;
+        dn.prefer_w4_wmma = kH == 768 && kF == 4096;
         mx::run(dn, st);
     };
     auto product = [&](int rows) {

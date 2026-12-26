@@ -71,6 +71,7 @@ struct Product {
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
+    bool prefer_w4_wmma = false;        ///< internal opt-in for batched W4A8 on supported devices and layouts
 };
 
 void run(const Product& p, void* stream);

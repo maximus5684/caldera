@@ -231,7 +231,138 @@ __global__ __launch_bounds__(128) void i8_gemm_wmma_64x64_kernel(
             }
         }
     }
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+#elif defined(BASALT_HIP_GFX103)
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 1;
+    const int wn = warp & 1;
+    const int tm = lane >> 2;
+    const int tn = lane & 3;
+
+    const int m_base = wm * 32 + tm * 4;
+    const int n_base0 = wn * 32 + tn * 4;
+    const int n_base1 = n_base0 + 16;
+
+    const int64_t m0 = (int64_t) blockIdx.y * 64;
+    const int64_t n0 = (int64_t) blockIdx.x * 64;
+
+    constexpr int kLdsStride = 68;
+    alignas(16) __shared__ int32_t sa[16][kLdsStride];
+    alignas(16) __shared__ int32_t sw[16][kLdsStride];
+
+    int32_t acc[4][8] = {};
+
+    for (int64_t k0 = 0; k0 < w_cols; k0 += 64) {
+        const bool fast_k = (k0 + 64 <= w_cols) && ((w_cols & 15) == 0);
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int chunk = p * 128 + tid;
+            const int lr = chunk >> 2;
+            const int lk_b = (chunk & 3) * 16;
+            const int lk = (chunk & 3) * 4;
+            const int64_t gr = m0 + lr;
+            uint4 va = make_uint4(0, 0, 0, 0);
+            if (gr < tokens) {
+                if (fast_k) {
+                    va = *reinterpret_cast<const uint4*>(a + gr * w_cols + k0 + lk_b);
+                } else {
+                    int8_t* vp = reinterpret_cast<int8_t*>(&va);
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        const int64_t gk = k0 + lk_b + j;
+                        vp[j] = (gk < w_cols) ? a[gr * w_cols + gk] : 0;
+                    }
+                }
+            }
+            sa[lk + 0][lr] = static_cast<int32_t>(va.x);
+            sa[lk + 1][lr] = static_cast<int32_t>(va.y);
+            sa[lk + 2][lr] = static_cast<int32_t>(va.z);
+            sa[lk + 3][lr] = static_cast<int32_t>(va.w);
+
+            if constexpr (!Planes) {
+                const int64_t gw = n0 + lr;
+                const int8_t* w_i8 = static_cast<const int8_t*>(w_raw);
+                uint4 vw = make_uint4(0, 0, 0, 0);
+                if (gw < w_rows) {
+                    if (fast_k) {
+                        vw = *reinterpret_cast<const uint4*>(w_i8 + gw * w_cols + k0 + lk_b);
+                    } else {
+                        int8_t* vp = reinterpret_cast<int8_t*>(&vw);
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            const int64_t gk = k0 + lk_b + j;
+                            vp[j] = (gk < w_cols) ? w_i8[gw * w_cols + gk] : 0;
+                        }
+                    }
+                }
+                sw[lk + 0][lr] = static_cast<int32_t>(vw.x);
+                sw[lk + 1][lr] = static_cast<int32_t>(vw.y);
+                sw[lk + 2][lr] = static_cast<int32_t>(vw.z);
+                sw[lk + 3][lr] = static_cast<int32_t>(vw.w);
+            }
+        }
+        if constexpr (Planes) {
+            const int lr = tid >> 1;
+            const int hb = tid & 1;
+            const int64_t gr = n0 + lr;
+            const int64_t gk = k0 + hb * 32;
+            if (gr < w_rows && gk < w_cols) {
+                const int b = (int)(gk >> 5);
+                const uint8_t* rowp = static_cast<const uint8_t*>(w_raw) + gr * basalt::kernels::i8p::kRowBytes;
+                basalt::kernels::i8p::Block blk;
+                blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
+                blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
+                uint32_t q[8];
+                basalt::kernels::i8p::codes(blk, q);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sw[hb * 8 + i][lr] = static_cast<int32_t>(q[i]);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sw[hb * 8 + i][lr] = 0;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll 4
+        for (int kp = 0; kp < 16; ++kp) {
+            const int4 a_u = *reinterpret_cast<const int4*>(&sa[kp][m_base]);
+            const int4 b_u0 = *reinterpret_cast<const int4*>(&sw[kp][n_base0]);
+            const int4 b_u1 = *reinterpret_cast<const int4*>(&sw[kp][n_base1]);
+            const int32_t va[4] = {a_u.x, a_u.y, a_u.z, a_u.w};
+            const int32_t vb[8] = {b_u0.x, b_u0.y, b_u0.z, b_u0.w, b_u1.x, b_u1.y, b_u1.z, b_u1.w};
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+                for (int nj = 0; nj < 8; ++nj) {
+                    acc[mi][nj] = __builtin_amdgcn_sdot4(va[mi], vb[nj], acc[mi][nj], false);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    float ws_arr[8];
+#pragma unroll
+    for (int nj = 0; nj < 8; ++nj) {
+        const int64_t r = n0 + (nj < 4 ? (n_base0 + nj) : (n_base1 + nj - 4));
+        ws_arr[nj] = (r < w_rows) ? w_scales[r] : 0.0f;
+    }
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const int64_t t = m0 + m_base + mi;
+        if (t >= tokens) continue;
+        const float as = a_scales[t];
+#pragma unroll
+        for (int nj = 0; nj < 8; ++nj) {
+            const int64_t r = n0 + (nj < 4 ? (n_base0 + nj) : (n_base1 + nj - 4));
+            if (r < w_rows) {
+                const float v = (float) acc[mi][nj] * as * ws_arr[nj];
+                store_epilogue(dst, ld_dst, epi, t, r, v);
+            }
+        }
+    }
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -437,6 +568,122 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
     const int64_t m0 = (int64_t) (first_m + (in_grp % m_in_grp)) * 128;
     const int64_t n0 = (int64_t) (in_grp / m_in_grp) * 128;
 
+#if defined(BASALT_HIP_GFX103)
+    const int wm_g10 = warp >> 2;
+    const int wn_g10 = warp & 3;
+    const int tm_g10 = lane >> 2;
+    const int tn_g10 = lane & 3;
+    const int m_base0 = wm_g10 * 64 + tm_g10 * 4;
+    const int m_base1 = m_base0 + 32;
+    const int n_base0 = wn_g10 * 32 + tn_g10 * 4;
+    const int n_base1 = n_base0 + 16;
+
+    constexpr int kLdsStride = 132;
+    alignas(16) __shared__ int32_t sa[16][kLdsStride];
+    alignas(16) __shared__ int32_t sw[16][kLdsStride];
+
+    int32_t acc[8][8] = {};
+
+    const int c0 = tid;
+    const int c1 = 256 + tid;
+    const int lr0 = c0 >> 2, lk0 = (c0 & 3) * 4;
+    const int lr1 = c1 >> 2, lk1 = (c1 & 3) * 4;
+
+    uint4 pa0, pa1, pw0, pw1;
+    prefetch_i8_tile_128(pa0, pa1, a, m0, tokens, 0, w_cols, tid);
+    if constexpr (!Planes) {
+        prefetch_i8_tile_128(pw0, pw1, static_cast<const int8_t*>(w_raw), n0, w_rows, 0, w_cols, tid);
+    }
+
+#pragma unroll 1
+    for (int64_t k0 = 0; k0 < w_cols; k0 += 64) {
+        sa[lk0 + 0][lr0] = static_cast<int32_t>(pa0.x);
+        sa[lk0 + 1][lr0] = static_cast<int32_t>(pa0.y);
+        sa[lk0 + 2][lr0] = static_cast<int32_t>(pa0.z);
+        sa[lk0 + 3][lr0] = static_cast<int32_t>(pa0.w);
+        sa[lk1 + 0][lr1] = static_cast<int32_t>(pa1.x);
+        sa[lk1 + 1][lr1] = static_cast<int32_t>(pa1.y);
+        sa[lk1 + 2][lr1] = static_cast<int32_t>(pa1.z);
+        sa[lk1 + 3][lr1] = static_cast<int32_t>(pa1.w);
+        if constexpr (!Planes) {
+            sw[lk0 + 0][lr0] = static_cast<int32_t>(pw0.x);
+            sw[lk0 + 1][lr0] = static_cast<int32_t>(pw0.y);
+            sw[lk0 + 2][lr0] = static_cast<int32_t>(pw0.z);
+            sw[lk0 + 3][lr0] = static_cast<int32_t>(pw0.w);
+            sw[lk1 + 0][lr1] = static_cast<int32_t>(pw1.x);
+            sw[lk1 + 1][lr1] = static_cast<int32_t>(pw1.y);
+            sw[lk1 + 2][lr1] = static_cast<int32_t>(pw1.z);
+            sw[lk1 + 3][lr1] = static_cast<int32_t>(pw1.w);
+        } else {
+            const int lr = tid >> 1;
+            const int hb = tid & 1;
+            const int64_t gr = n0 + lr;
+            const int64_t gk = k0 + hb * 32;
+            if (gr < w_rows && gk < w_cols) {
+                const int b = (int)(gk >> 5);
+                const uint8_t* rowp = static_cast<const uint8_t*>(w_raw) + gr * basalt::kernels::i8p::kRowBytes;
+                basalt::kernels::i8p::Block blk;
+                blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
+                blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
+                uint32_t q[8];
+                basalt::kernels::i8p::codes(blk, q);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sw[hb * 8 + i][lr] = static_cast<int32_t>(q[i]);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sw[hb * 8 + i][lr] = 0;
+            }
+        }
+        __syncthreads();
+
+        const int64_t knext = k0 + 64;
+        if (knext < w_cols) {
+            prefetch_i8_tile_128(pa0, pa1, a, m0, tokens, knext, w_cols, tid);
+            if constexpr (!Planes) {
+                prefetch_i8_tile_128(pw0, pw1, static_cast<const int8_t*>(w_raw), n0, w_rows, knext, w_cols, tid);
+            }
+        }
+
+#pragma unroll 4
+        for (int kp = 0; kp < 16; ++kp) {
+            const int4 a_u0 = *reinterpret_cast<const int4*>(&sa[kp][m_base0]);
+            const int4 a_u1 = *reinterpret_cast<const int4*>(&sa[kp][m_base1]);
+            const int4 b_u0 = *reinterpret_cast<const int4*>(&sw[kp][n_base0]);
+            const int4 b_u1 = *reinterpret_cast<const int4*>(&sw[kp][n_base1]);
+            const int32_t va[8] = {a_u0.x, a_u0.y, a_u0.z, a_u0.w, a_u1.x, a_u1.y, a_u1.z, a_u1.w};
+            const int32_t vb[8] = {b_u0.x, b_u0.y, b_u0.z, b_u0.w, b_u1.x, b_u1.y, b_u1.z, b_u1.w};
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+#pragma unroll
+                for (int nj = 0; nj < 8; ++nj) {
+                    acc[mi][nj] = __builtin_amdgcn_sdot4(va[mi], vb[nj], acc[mi][nj], false);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    float ws_arr[8];
+#pragma unroll
+    for (int nj = 0; nj < 8; ++nj) {
+        const int64_t r = n0 + (nj < 4 ? (n_base0 + nj) : (n_base1 + nj - 4));
+        ws_arr[nj] = (r < w_rows) ? w_scales[r] : 0.0f;
+    }
+#pragma unroll
+    for (int mi = 0; mi < 8; ++mi) {
+        const int64_t t = m0 + (mi < 4 ? (m_base0 + mi) : (m_base1 + mi - 4));
+        if (t >= tokens) continue;
+        const float as = a_scales[t];
+#pragma unroll
+        for (int nj = 0; nj < 8; ++nj) {
+            const int64_t r = n0 + (nj < 4 ? (n_base0 + nj) : (n_base1 + nj - 4));
+            if (r < w_rows) {
+                const float v = (float) acc[mi][nj] * as * ws_arr[nj];
+                store_epilogue(dst, ld_dst, epi, t, r, v);
+            }
+        }
+    }
+#else
 #if defined(BASALT_HIP_GFX11)
     // XOR-swizzled 16 KiB LDS (zero bank conflicts on ds_store_b128 and ds_read_b128, up to 4 WG/CU).
     constexpr int kLdsStride = 64;
@@ -623,6 +870,74 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
             }
         }
     }
+#elif defined(BASALT_HIP_GFX11)
+    const int d_half = lane >> 4;
+    float ws_arr[4];
+#pragma unroll
+    for (int nj = 0; nj < 4; ++nj) {
+        const int64_t r = n0 + wn * 64 + nj * 16 + d_col;
+        ws_arr[nj] = (r < w_rows) ? w_scales[r] : 0.0f;
+    }
+    float* const ws = reinterpret_cast<float*>(sa) + warp * 256;
+    const bool aligned4 = ((ld_dst & 3) == 0) &&
+        ((epi == (int) Epilogue::StoreBF16) ? (((uintptr_t) dst & 7) == 0) : (((uintptr_t) dst & 15) == 0));
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int base_t = wm * 32 + mi * 16;
+        float as_arr[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t t = m0 + base_t + d_half + 2 * i;
+            as_arr[i] = (t < tokens) ? a_scales[t] : 0.0f;
+        }
+#pragma unroll
+        for (int nj = 0; nj < 4; ++nj) {
+            const int base_n = wn * 64 + nj * 16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                ws[(d_half + 2 * i) * 16 + d_col] = (float) acc[mi][nj][i] * as_arr[i] * ws_arr[nj];
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            if (m0 + base_t + 16 <= tokens && n0 + base_n + 16 <= w_rows && aligned4) {
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int idx = lane + k * 32;
+                    const int r = idx >> 2, c4 = (idx & 3) * 4;
+                    const float4 v = *reinterpret_cast<const float4*>(ws + r * 16 + c4);
+                    const int64_t out_idx = (m0 + base_t + r) * ld_dst + n0 + base_n + c4;
+                    if (epi == (int) Epilogue::Store) {
+                        *reinterpret_cast<float4*>(static_cast<float*>(dst) + out_idx) = v;
+                    } else if (epi == (int) Epilogue::Add) {
+                        float4* const p = reinterpret_cast<float4*>(static_cast<float*>(dst) + out_idx);
+                        float4 cur = *p;
+                        cur.x += v.x; cur.y += v.y; cur.z += v.z; cur.w += v.w;
+                        *p = cur;
+                    } else {
+                        const uint32_t b0 = (uint32_t) basalt::kernels::bf16_from_f32(v.x) |
+                                            ((uint32_t) basalt::kernels::bf16_from_f32(v.y) << 16);
+                        const uint32_t b1 = (uint32_t) basalt::kernels::bf16_from_f32(v.z) |
+                                            ((uint32_t) basalt::kernels::bf16_from_f32(v.w) << 16);
+                        *reinterpret_cast<uint2*>(static_cast<uint16_t*>(dst) + out_idx) = make_uint2(b0, b1);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int idx = lane + k * 32;
+                    const int r = idx >> 2, c4 = (idx & 3) * 4;
+                    const int64_t t = m0 + base_t + r;
+                    if (t < tokens) {
+                        const float4 v = *reinterpret_cast<const float4*>(ws + r * 16 + c4);
+                        const int64_t n = n0 + base_n + c4;
+                        if (n + 0 < w_rows) store_epilogue(dst, ld_dst, epi, t, n + 0, v.x);
+                        if (n + 1 < w_rows) store_epilogue(dst, ld_dst, epi, t, n + 1, v.y);
+                        if (n + 2 < w_rows) store_epilogue(dst, ld_dst, epi, t, n + 2, v.z);
+                        if (n + 3 < w_rows) store_epilogue(dst, ld_dst, epi, t, n + 3, v.w);
+                    }
+                }
+            }
+        }
+    }
 #else
     const int d_half = lane >> 4;
     float ws_arr[4];
@@ -648,6 +963,7 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
             }
         }
     }
+#endif
 #endif
 #endif
 }

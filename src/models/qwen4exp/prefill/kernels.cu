@@ -264,6 +264,13 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
         default: prefill_flash::swiglu_interleaved(gu, h16, n, stream);
     }
 }
+void swiglu_interleaved_fp8_grouped(const SwigluFp8GroupItem* items, int count, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::swiglu_interleaved_fp8_grouped(items, count, stream); break;
+        case kA3bShape: prefill_a3b::swiglu_interleaved_fp8_grouped(items, count, stream); break;
+        default: prefill_flash::swiglu_interleaved_fp8_grouped(items, count, stream);
+    }
+}
 void swiglu_interleaved_grouped(const SwigluGroupItem* items, int count, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::swiglu_interleaved_grouped(items, count, stream); break;
@@ -290,6 +297,13 @@ void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
         case kMoeShape: prefill_moe::copy_i32(dst, src, n, stream); break;
         case kA3bShape: prefill_a3b::copy_i32(dst, src, n, stream); break;
         default: prefill_flash::copy_i32(dst, src, n, stream);
+    }
+}
+void gather_rows16_fp8(const uint16_t* x16, const int32_t* src, uint8_t* dst_q, float* dst_s, int64_t n, int64_t width, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::gather_rows16_fp8(x16, src, dst_q, dst_s, n, width, stream); break;
+        case kA3bShape: prefill_a3b::gather_rows16_fp8(x16, src, dst_q, dst_s, n, width, stream); break;
+        default: prefill_flash::gather_rows16_fp8(x16, src, dst_q, dst_s, n, width, stream);
     }
 }
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {

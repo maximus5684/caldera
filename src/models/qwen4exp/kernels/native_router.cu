@@ -854,19 +854,14 @@ __global__ void hip_router_bf16_pair_plan_multi_kernel(const float* __restrict__
             acc[r] = __fmaf_rn(router_f32_from_bf16((uint16_t) (weight >> 16)), in.y, acc[r]);
         }
     }
-    __shared__ float partials[R][32];
-    if (t < 32) {
-#pragma unroll
-        for (int r = 0; r < R; ++r) partials[r][t] = 0.0f;
-    }
-    __syncthreads();
+    __shared__ float partials[R][8];
     float sum = router_mmvf_warp_scatter4(acc);
     if ((t & 31) < R) partials[t & 31][t >> 5] = sum;
     __syncthreads();
     if (t < 32) {
         float pv[R];
 #pragma unroll
-        for (int r = 0; r < R; ++r) pv[r] = partials[r][t];
+        for (int r = 0; r < R; ++r) pv[r] = (t < 8) ? partials[r][t] : 0.0f;
         sum = router_mmvf_warp_scatter4(pv);
     }
     if (t < R) {

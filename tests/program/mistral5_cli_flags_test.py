@@ -21,6 +21,13 @@ def main():
         (["--spec", "-1", "--help"], 2, "--spec needs a nonnegative integer"),
     ]
     failures = []
+    result = subprocess.run([engine, "--list-flags"], env=env, capture_output=True, text=True, timeout=10)
+    advertised = result.stdout.splitlines()
+    missing = {"--kv", "--spec"} - set(advertised)
+    if result.returncode != 0 or missing:
+        failures.append(f"--list-flags: exit={result.returncode}, missing={sorted(missing)}, stderr={result.stderr[:300]!r}")
+    if advertised != sorted(set(advertised)):
+        failures.append("--list-flags: expected sorted, unique flag names")
     with tempfile.TemporaryDirectory() as td:
         pack = str(Path(td) / "mistral5.basalt")
         writer = ModelWriter(pack)
