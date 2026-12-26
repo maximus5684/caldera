@@ -5,6 +5,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prefill_policy.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
@@ -21,10 +22,12 @@ constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
     const int E = g_.n_embd;
+    const bool file_windows = !embeds && file_prefill_windows();
+    windows |= file_windows;
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
-        rows = std::min(kRows, rows);
+        rows = std::min(file_windows ? kRows : kDecodeRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
             return false;
@@ -116,14 +119,19 @@ bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); 
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
+    return m_.experts()->off_card() ? kCopiedFrom : 2 * kDecodeRows;
+}
+
+bool Session::file_prefill_windows() const {
+    const auto spill = m_.tier()->spill();
+    return prefill_window_only(m_.context(), m_.slots(), !m_.tier()->peers().empty(), spill.experts, spill.total);
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
 // beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
-    if (tokens <= chunk_from() || prompt_->began()) return 0;
+    if (tokens <= chunk_from() || prompt_->began() || file_prefill_windows()) return 0;
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();
@@ -133,7 +141,7 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
-// windows of kRows rows (each window's rows kept before the next one).
+// windows (each window's rows kept before the next one).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
