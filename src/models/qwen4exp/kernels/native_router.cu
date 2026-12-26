@@ -1006,12 +1006,232 @@ __global__ void hip_router_bf16_pair_plan_multi_kernel(const float* __restrict__
     }
 }
 
+#if defined(BASALT_HIP_GFX11)
+// logits another block of the launch has just written: read past the block's own cache
+struct RouterFreshLogits {
+    const float* p;
+    __device__ __forceinline__ float operator[](int i) const {
+        return __builtin_nontemporal_load((const __attribute__((address_space(1))) float*) p + i);
+    }
+};
+// One block takes four rows for up to four tokens: the rows' weights are read once or twice a window, not once a token.  Each
+// token's sums run in the order of the launch per token above, so the bits are the same.
+template <int REG, int KT, bool NORM, int NT>
+__launch_bounds__(256, 2)
+__global__ void hip_router_bf16_pair_plan_multi_gfx11_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w0,
+                                     float* __restrict__ y0, int n0, const uint16_t* __restrict__ w1,
+                                     float* __restrict__ y1, int32_t* __restrict__ ids,
+                                     float* __restrict__ weights, ResidentPlanArgs p) {
+    constexpr int R = 4, N = 2048, S = N / 512;   // S: the pairs of a thread
+    const unsigned rows = (unsigned) ((n0 + 1 + R - 1) / R);
+    constexpr int G = NT > 4 ? (NT + 1) / 2 : NT;   // the tokens of a block
+    typedef const __attribute__((address_space(1))) uint32_t* gu32;
+    typedef const __attribute__((address_space(1))) float2* gf2;
+    const int t = (int) threadIdx.x;
+    const int r0 = (int) blockIdx.x * R;
+    const int n_out = n0 + 1;
+    const int k0 = (int) blockIdx.y * G;
+    uint32_t wv[S][R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int g = min(r0 + r, n_out - 1);
+        const gu32 row = (gu32) reinterpret_cast<const uint32_t*>(g < n0 ? w0 + (size_t) g * N : w1);
+#pragma unroll
+        for (int i = 0; i < S; ++i) wv[i][r] = __builtin_nontemporal_load(row + t + i * 256);
+    }
+    float acc[G][R];
+#pragma unroll
+    for (int k = 0; k < G; ++k) {
+        const gf2 xt = (gf2) reinterpret_cast<const float2*>(x + (size_t) min(k0 + k, NT - 1) * N);
+        float2 in[S];
+#pragma unroll
+        for (int i = 0; i < S; ++i) { in[i].x = xt[t + i * 256].x; in[i].y = xt[t + i * 256].y; }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float a = 0.0f;
+#pragma unroll
+            for (int i = 0; i < S; ++i) {
+                a = __fmaf_rn(router_f32_from_bf16((uint16_t) wv[i][r]), in[i].x, a);
+                a = __fmaf_rn(__uint_as_float(wv[i][r] & 0xffff0000u), in[i].y, a);
+            }
+            acc[k][r] = a;
+        }
+    }
+    __shared__ float partials[G][R][8];
+    const int lane = t & 31, w = t >> 5;
+#pragma unroll
+    for (int k = 0; k < G; ++k) {
+        const float sum = router_mmvf_warp_scatter4(acc[k]);
+        if (lane < R) partials[k][lane][w] = sum;
+    }
+    __syncthreads();
+    if (w < G && k0 + w < NT) {   // a warp a token
+        float pv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) pv[r] = lane < 8 ? partials[w][r][lane & 7] : 0.0f;
+        const float sum = router_mmvf_warp_scatter4(pv);
+        const int g = r0 + lane;
+        if (lane < R && g < n_out) {
+            if (g < n0) y0[(size_t) (k0 + w) * n0 + g] = sum;
+            else y1[k0 + w] = sum;
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    __shared__ int is_last;
+    if (t == 0) {
+        const unsigned int total_blocks = rows * gridDim.y;
+        const unsigned int done =
+            __hip_atomic_fetch_add(&g_hip_route_pair_done, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        if (done + 1u == total_blocks) {
+            __hip_atomic_store(&g_hip_route_pair_done, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            is_last = 1;
+        } else {
+            is_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!is_last) return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+    __shared__ int16_t s_cnt[512];
+    __shared__ int16_t s_first[512];
+    __shared__ int16_t s_ent[512];
+    __shared__ int32_t s_ids[64];
+    for (int i = t; i < p.n_expert; i += 256) s_cnt[i] = 0;
+    if (w < NT) {
+        const RouterFreshLogits vy0{y0 + (size_t) w * (REG * 32)};
+        const int mine = route_row<REG, KT, NORM>(vy0, ids + (size_t) w * KT, weights + (size_t) w * KT, lane);
+        if (lane < KT) s_ids[w * KT + lane] = mine;
+    }
+    __syncthreads();
+    if (w != 0) return;
+
+    constexpr int n = NT * KT;
+    const bool v0 = (lane < n);
+    const int x0 = v0 ? s_ids[lane] : -1;
+    const bool v1 = (lane + 32 < n);
+    const int x1 = v1 ? s_ids[lane + 32] : -1;
+    const int32_t slot0 = (v0 && x0 >= 0 && x0 < p.n_expert) ? p.res[x0] : -1;
+    const int32_t slot1 = (v1 && x1 >= 0 && x1 < p.n_expert) ? p.res[x1] : -1;
+    if (p.tally != nullptr) {
+        if (slot0 >= 0) atomicAdd(&p.tally[x0], 1u);
+        if (slot1 >= 0) atomicAdd(&p.tally[x1], 1u);
+    }
+    if (__ballot_sync(0xffffffffu, (v0 && slot0 < 0) || (v1 && slot1 < 0)) != 0u) {
+        if (lane == 0) {
+            p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+            if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+    unsigned same0 = __ballot_sync(0xffffffffu, v0);
+#pragma unroll
+    for (int bit = 0; bit < 10; ++bit) {
+        const unsigned set = __ballot_sync(0xffffffffu, (x0 >> bit) & 1);
+        same0 &= (x0 >> bit) & 1 ? set : ~set;
+    }
+    int r0_pos = 0;
+    if (v0) {
+        r0_pos = __popc(same0 & ((1u << lane) - 1u));
+        if (r0_pos == 0) s_first[x0] = (int16_t) lane;
+        if (lane == __ffs(same0) - 1) s_cnt[x0] = (int16_t) __popc(same0);
+    }
+    __syncwarp();
+    unsigned same1 = __ballot_sync(0xffffffffu, v1);
+#pragma unroll
+    for (int bit = 0; bit < 10; ++bit) {
+        const unsigned set = __ballot_sync(0xffffffffu, (x1 >> bit) & 1);
+        same1 &= (x1 >> bit) & 1 ? set : ~set;
+    }
+    int r1_pos = 0;
+    if (v1) {
+        const int base = (int) s_cnt[x1];
+        r1_pos = base + __popc(same1 & ((1u << lane) - 1u));
+        if (r1_pos == 0) s_first[x1] = (int16_t) (lane + 32);
+        __syncwarp(same1);
+        if (lane == __ffs(same1) - 1) s_cnt[x1] = (int16_t) (base + __popc(same1));
+    }
+    __syncwarp();
+    const bool f0 = (v0 && (int) s_first[x0] == lane);
+    const bool f1 = (v1 && (int) s_first[x1] == lane + 32);
+    const int g0 = f0 ? 1 : 0, e0 = f0 ? (int) s_cnt[x0] : 0;
+    const int g1 = f1 ? 1 : 0, e1 = f1 ? (int) s_cnt[x1] : 0;
+    int ig0 = g0, ie0 = e0, ig1 = g1, ie1 = e1;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int vg0 = __shfl_up_sync(0xffffffffu, ig0, o);
+        const int ve0 = __shfl_up_sync(0xffffffffu, ie0, o);
+        const int vg1 = __shfl_up_sync(0xffffffffu, ig1, o);
+        const int ve1 = __shfl_up_sync(0xffffffffu, ie1, o);
+        if (lane >= o) { ig0 += vg0; ie0 += ve0; ig1 += vg1; ie1 += ve1; }
+    }
+    const int tot_g0 = __shfl_sync(0xffffffffu, ig0, 31);
+    const int tot_e0 = __shfl_sync(0xffffffffu, ie0, 31);
+    const int groups = tot_g0 + __shfl_sync(0xffffffffu, ig1, 31);
+    const int grp0 = ig0 - g0, ent0 = ie0 - e0;
+    const int grp1 = tot_g0 + ig1 - g1, ent1 = tot_e0 + ie1 - e1;
+
+    const long long capx = p.capx;
+    int32_t* counts = p.plan;
+    int32_t* start = p.plan + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok_out = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
+    int32_t* start2 = p.plan + ptr_off + 4 * capx;
+    if (f0) {
+        ptr[grp0] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot0] : (size_t) slot0 * (size_t) p.blob));
+        start[grp0] = ent0;
+        s_ent[x0] = (int16_t) ent0;
+    }
+    if (f1) {
+        ptr[grp1] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot1] : (size_t) slot1 * (size_t) p.blob));
+        start[grp1] = ent1;
+        s_ent[x1] = (int16_t) ent1;
+    }
+    __syncwarp();
+    if (v0) {
+        const int at0 = (int) s_ent[x0] + r0_pos;
+        dst[at0] = lane;
+        tok_out[at0] = lane / KT;
+    }
+    if (v1) {
+        const int at1 = (int) s_ent[x1] + r1_pos;
+        dst[at1] = lane + 32;
+        tok_out[at1] = (lane + 32) / KT;
+    }
+    if (lane == 0) {
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+    }
+}
+#endif
+
 template <int REG, int KT, bool NORM>
 void launch_hip_router_pair_plan_multi(const float* x, const uint16_t* w0, float* y0, int n0,
                                        const uint16_t* w1, float* y1, int n_in, int n_tok, int32_t* ids,
                                        float* weights, const ResidentPlanArgs& plan, cudaStream_t cs) {
     const dim3 grid((unsigned) ((n0 + 1 + 3) / 4), (unsigned) n_tok);
     const dim3 block(256);
+#if defined(BASALT_HIP_GFX11)
+    if (n_in == 2048 && n_tok >= 3) {
+        const dim3 rows((unsigned) ((n0 + 1 + 3) / 4), n_tok > 4 ? 2u : 1u);
+        switch (n_tok) {
+            case 2: hip_router_bf16_pair_plan_multi_gfx11_kernel<REG, KT, NORM, 2><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
+            case 3: hip_router_bf16_pair_plan_multi_gfx11_kernel<REG, KT, NORM, 3><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
+            case 4: hip_router_bf16_pair_plan_multi_gfx11_kernel<REG, KT, NORM, 4><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
+            case 5: hip_router_bf16_pair_plan_multi_gfx11_kernel<REG, KT, NORM, 5><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
+            case 6: hip_router_bf16_pair_plan_multi_gfx11_kernel<REG, KT, NORM, 6><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
+            case 7: if constexpr (7 * KT <= 64) hip_router_bf16_pair_plan_multi_gfx11_kernel<REG, KT, NORM, 7><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
+            case 8: if constexpr (8 * KT <= 64) hip_router_bf16_pair_plan_multi_gfx11_kernel<REG, KT, NORM, 8><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
+            default: break;
+        }
+    }
+#endif
     switch (n_tok) {
         case 2: hip_router_bf16_pair_plan_multi_kernel<REG, KT, NORM, 2><<<grid, block, 0, cs>>>(x, w0, y0, n0, w1, y1, n_in, ids, weights, plan); break;
         case 3: hip_router_bf16_pair_plan_multi_kernel<REG, KT, NORM, 3><<<grid, block, 0, cs>>>(x, w0, y0, n0, w1, y1, n_in, ids, weights, plan); break;

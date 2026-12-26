@@ -2720,7 +2720,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
 #endif
         {
 #if defined(__HIPCC__)
-            if ((exl3_is_gfx11_device() || exl3_is_gfx12_device()) && nb % 4 == 0 && (int) cap_entries * (nf / kHad) <= kExl3MidCntCap) {
+            if (!exl3_is_gfx11_device() && exl3_is_gfx12_device() && nb % 4 == 0 && (int) cap_entries * (nf / kHad) <= kExl3MidCntCap) {
                 Exl3FusedEpilogue ep{ha, nullptr, swiglu_limit};
                 launch_pdl(exl3_pair_rows_v8_dev_kernel<4, 1>, grid, dim3(32 * 4), 0, s, a, ep);
                 fused_mid = true;
@@ -2767,7 +2767,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
 #endif
         {
 #if defined(__HIPCC__)
-            if ((exl3_is_gfx11_device() || exl3_is_gfx12_device()) && nb % 4 == 0 && (int) cap_entries * (ne / kHad) <= kExl3OutCntCap) {
+            if (!exl3_is_gfx11_device() && exl3_is_gfx12_device() && nb % 4 == 0 && (int) cap_entries * (ne / kHad) <= kExl3OutCntCap) {
                 Exl3FusedEpilogue ep{{}, out, 0.f};
                 launch_pdl(exl3_pair_rows_v8_dev_kernel<4, 2>, grid, dim3(32 * 4), 0, s, d, ep);
                 fused_out = true;

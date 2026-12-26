@@ -873,6 +873,99 @@ __global__ void __launch_bounds__(R * 32) dense_sk_t1_direct_kernel(const uint8_
 }
 #endif
 
+#if defined(BASALT_BACKEND_HIP)
+// gfx11 int8 WMMA tile kernel for 2..8 tokens (16 rows/CTA, 8 warps/CTA, zero LDS activation staging, exact chain order).
+template <int T, int CH>
+__global__ void __launch_bounds__(256) dense_sk_wmma_gfx11_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
+                                                                  const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
+                                                                  const uint8_t* __restrict__ x) {
+#if defined(__GFX11__)
+    static_assert(CH == 4 || CH == 8, "K = 2048 or 4096");
+    using v4i32 = int __attribute__((ext_vector_type(4)));
+    using v8i32 = int __attribute__((ext_vector_type(8)));
+    constexpr int K = CH * 512, NB = K / 32, NCW = CH / 2, Q = CH == 4 ? 2 : 6;
+    __shared__ float part[4][Q][T][16];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l = lane & 15, half = lane >> 4;
+    const int h = warp & 3, odd = warp >> 2;
+    x += (size_t) blockIdx.y * T * NB * kQ81B;
+    const int g = blockIdx.x * 16;
+    const bool second = g >= n0;
+    const int row = second ? g - n0 : g, n_out = second ? n1 : n0;
+    const uint8_t* wm = second ? w1 : w0;
+    const uint8_t* wr = wm + (size_t) (row + l) * K + h * 128;
+    const auto chunk = [&](int i) { return odd + (CH == 4 ? 2 * i : (i == 0 ? 0 : i == 1 ? 6 : 2 * i - 2)); };
+    uint4 wv[2][8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) wv[i][j] = dense_stream16(wr + chunk(i) * 512 + j * 16);
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int i2 = 0; i2 < NCW; i2 += 2)
+#pragma unroll
+    for (int ii = 0; ii < 2; ++ii) {
+        const int i = i2 + ii;
+        const int c = chunk(i);
+        if (i != 1)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+        int xs[4] = {0, 0, 0, 0};
+        v4i32 xb[8] = {};
+        if (l < T) {
+            using gi32 = const __attribute__((address_space(1))) int;
+            using gv4 = const __attribute__((address_space(1), aligned(4))) v4i32;
+            const uint8_t* bp = x + ((size_t) l * NB + 16 * c + 4 * h) * kQ81B;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                xs[k] = *(gi32*) (bp + k * kQ81B);
+                xb[2 * k] = *(gv4*) (bp + k * kQ81B + 4);
+                xb[2 * k + 1] = *(gv4*) (bp + k * kQ81B + 20);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int d0 = xs[k];
+            const v4i32 b0 = xb[2 * k], b1 = xb[2 * k + 1];
+            const float s = __half2float(__ushort_as_half((unsigned short) (d0 & 0xffff)));
+            v4i32 a0, a1;
+            __builtin_memcpy(&a0, &wv[ii][2 * k], 16);
+            __builtin_memcpy(&a1, &wv[ii][2 * k + 1], 16);
+            v8i32 d = {0, 0, 0, 0, 0, 0, 0, 0};
+            d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, d, false);
+            d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, d, false);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = fmaf(s, (float) d[e], acc[e]);
+        }
+        if (i + 2 < NCW)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wv[ii][j] = dense_stream16(wr + chunk(i + 2) * 512 + j * 16);
+        asm volatile("" : : "v"(acc[0]));
+        if (i >= 1 && l < T) {
+            const int q = odd + (i == 1 ? 0 : 2 * i - 2);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) part[h][q][l][half + 2 * e] = acc[e];
+        }
+    }
+    __syncthreads();
+    if (tid < T * 16) {
+        const int t = tid >> 4, r = tid & 15;
+        float v[4];
+#pragma unroll
+        for (int hb = 0; hb < 4; ++hb) {
+            v[hb] = part[hb][0][t][r];
+#pragma unroll
+            for (int q = 1; q < Q; ++q) v[hb] += part[hb][q][t][r];
+        }
+        const float rs = reinterpret_cast<const float*>(wm + (size_t) n_out * K)[row + r];
+        ((second ? y1 : y0) + (size_t) blockIdx.y * T * n_out)[(size_t) t * n_out + row + r] =
+            __fmul_rn((v[0] + v[1]) + (v[2] + v[3]), rs);
+    }
+#else
+    (void) w0; (void) y0; (void) n0; (void) w1; (void) y1; (void) n1; (void) x;
+#endif
+}
+#endif
+
 template <int T, int CH>
 void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
 #if defined(BASALT_BACKEND_HIP)
@@ -896,6 +989,21 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
             const int grid = max_blocks < pers_blocks ? max_blocks : pers_blocks;
             launch_pdl(dense_sk_t1_direct_kernel<CH, R>, dim3((unsigned) grid, (unsigned) tiles),
                        dim3(R * 32), (size_t) 0, s,
+                       (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
+            return;
+        }
+    }
+    if constexpr (T >= 2 && (CH == 4 || CH == 8)) {
+        static int arch_major[64] = {};
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 64 && arch_major[dev] == 0) {
+            cudaDeviceProp prop{};
+            arch_major[dev] = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) ? prop.major : -1;
+        }
+        if (dev >= 0 && dev < 64 && arch_major[dev] == 11 && T >= (CH == 4 ? 3 : 4) && n0 % 16 == 0 && n1 % 16 == 0) {
+            launch_pdl(dense_sk_wmma_gfx11_kernel<T, CH>, dim3((unsigned) ((n0 + n1) / 16), (unsigned) tiles),
+                       dim3(256u), (size_t) 0, s,
                        (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
             return;
         }

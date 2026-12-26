@@ -391,7 +391,11 @@ void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int 
     int screen = 0, grid = 0;
     bool is_gfx12 = false;
     grids<NC>(screen, grid, is_gfx12);
+#if defined(BASALT_HIP_GFX11)
+    if (NC >= 6 && k != nullptr) {
+#else
     if (is_gfx12 && k != nullptr) {
+#endif
         // 4-bit bitplane screening on 2048-dim heads prunes too few rows on gfx12 to amortize the
         // extra 50% weight-bandwidth pass; run the streaming nontemporal exact pass directly.
         launch_pdl(i8p_rows_kernel<NC>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, ld, ids,
