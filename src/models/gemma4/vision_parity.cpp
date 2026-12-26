@@ -1,7 +1,7 @@
 // src/models/gemma4/vision_parity.cpp - Gemma 4's image encoder on the real projector: per picture its plan, the encode time
 // and the rows, written for an outside reference with the picture the encoder read.
 //
-//   gemma4_vision_parity <model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...
+//   gemma4_vision_parity <model.caldera | model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...
 //
 // --dump: DIR/<name>.rgb (the prepared picture, interleaved u8), DIR/<name>.dims (its width and height), DIR/<name>.f32 (the
 // rows [cells][width] as float32) and DIR/<name>.pooled.f32 (the pooled rows before the projection). The time is the mean of
@@ -36,6 +36,10 @@ std::string stem(const std::string& path) {
     return dot == std::string::npos ? s : s.substr(0, dot);
 }
 
+bool has_ext(const std::string& path, const char* ext, size_t n) {
+    return path.size() > n && path.compare(path.size() - n, n, ext) == 0;
+}
+
 bool write_bytes(const std::string& path, const void* p, size_t n) {
     std::FILE* f = std::fopen(path.c_str(), "wb");
     const bool ok = f && std::fwrite(p, 1, n, f) == n;
@@ -58,13 +62,13 @@ int main(int argc, char** argv) {
         else images.push_back(a);
     }
     if (model.empty() || images.empty()) {
-        std::fprintf(stderr, "usage: gemma4_vision_parity <model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...\n");
+        std::fprintf(stderr, "usage: gemma4_vision_parity <model.caldera | model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...\n");
         return 2;
     }
     std::string err;
     core::ModelFile file;
     core::FileRange range(model);
-    if (model.size() > 7 && model.compare(model.size() - 7, 7, ".basalt") == 0) {
+    if (has_ext(model, ".caldera", 8) || has_ext(model, ".basalt", 7)) {
         if (!file.open(model, err) || file.range("vision/mmproj").empty()) {
             std::printf("no vision/mmproj in %s %s\n", model.c_str(), err.c_str());
             return 2;

@@ -848,7 +848,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", required=True, metavar="DIR", help="Thinking Machines' Inkling 2 checkpoint directory")
     ap.add_argument("--dflash2", metavar="DIR", help="DFlash2DraftModel directory embedded as dflash2.* in place of dspark.*")
-    ap.add_argument("--out", required=True, help="the .basalt file to write")
+    ap.add_argument("--out", required=True, help="the .caldera (or .basalt) file to write")
     ap.add_argument("--name")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--force", action="store_true")

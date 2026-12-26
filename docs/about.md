@@ -1,8 +1,8 @@
 # What is Caldera
 
-Caldera is a local LLM inference engine for AMD Radeon RDNA 2, RDNA 3, RDNA 3.5, and RDNA 4 GPUs on Linux (ROCm) and Windows (HIP SDK). It runs mixture-of-experts and dense `.basalt` models on a single Radeon GPU, keeping MoE experts that do not fit in VRAM in system RAM, and optionally across multiple GPUs in peer or split mode. The server exposes OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) and Anthropic-compatible (`/v1/messages`) HTTP APIs alongside a built-in web UI.
+Caldera is a local LLM inference engine for AMD Radeon RDNA 2, RDNA 3, RDNA 3.5, and RDNA 4 GPUs on Linux (ROCm) and Windows (HIP SDK). It runs mixture-of-experts and dense `.caldera` (and `.basalt`) models on a single Radeon GPU, keeping MoE experts that do not fit in VRAM in system RAM, and optionally across multiple GPUs in peer or split mode. The server exposes OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) and Anthropic-compatible (`/v1/messages`) HTTP APIs alongside a built-in web UI.
 
-Each model is one `.basalt` file; [models](models/index.md) lists the supported architectures and [model-file](model-file.md) documents the pack format. To start, see the [README](../README.md), [running](running.md), and [configuration](configuration/index.md).
+Each model is one `.caldera` (or `.basalt`) file; [models](models/index.md) lists the supported architectures and [model-file](model-file.md) documents the pack format. To start, see the [README](../README.md), [running](running.md), and [configuration](configuration/index.md).
 
 ## Origin and attribution
 

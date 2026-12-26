@@ -444,7 +444,7 @@ void usage(const std::string& engine) {
     std::printf(
         "basalt-bench - the standard benchmark: decode fixtures, prefill depths, quality suite, wikitext KLD gate\n"
         "\n"
-        "usage: basalt-bench --model FILE.basalt [options] [-- ENGINE ARGS...]\n"
+        "usage: basalt-bench --model FILE.caldera [options] [-- ENGINE ARGS...]\n"
         "\n"
         "what to run (default: -p 16384 -t conv,struct,prose; giving one of -p / -t runs only what is given)\n"
         "  -t LIST            decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\n"
@@ -494,7 +494,7 @@ void usage(const std::string& engine) {
         "                     host-to-device copy speed (the figures --community records), then exit; no model, no engine\n"
         "\n"
         "engine\n"
-        "  --model FILE       a .basalt model file\n"
+        "  --model FILE       a .caldera (or .basalt) model file\n"
         "  --gpu A,B,..|all   the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n"
         "                     --gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\n"
         "                     other --flag is an engine flag, passed on as given (same names as `basalt`; the engine\n"

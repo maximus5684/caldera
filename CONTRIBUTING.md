@@ -31,7 +31,7 @@ Caldera is a local LLM inference engine for AMD Radeon RDNA 2, RDNA 3, RDNA 3.5,
 - **Adding a model:**
   1. Implement the model adapter under `src/models/<model>/` and register it in `cmake/models.cmake` and `src/models/registry.cpp`.
   2. Keep shared code model-agnostic and document the pack layout under `docs/model-file/` and `docs/models/`.
-  3. Note on catalog packs: Caldera's official catalog only ships verified upstream `.basalt` packs. Users can convert local GGUF or EXL3 checkpoints with `tools/convert/convert.py` (see [docs/model-file.md](docs/model-file.md)).
+  3. Note on catalog packs: Caldera's official catalog only ships verified upstream `.caldera` and `.basalt` packs. Users can convert local GGUF or EXL3 checkpoints with `tools/convert/convert.py` (see [docs/model-file.md](docs/model-file.md)).
 - **Adding or optimizing a kernel:**
   1. Keep kernels as `__device__` stage functions with thin `__global__` wrappers.
   2. Provide a parity test, a microbenchmark, and an ABBA `caldera-bench` run on target hardware.

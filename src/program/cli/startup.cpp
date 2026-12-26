@@ -187,7 +187,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
 
 std::optional<int> prepare_model_process(const CommonOptions& o) {
     if (o.model.empty()) {
-        basalt::log::error("basalt generate", "--model FILE.basalt is required");
+        basalt::log::error("basalt generate", "--model FILE.caldera (or FILE.basalt) is required");
         usage();
         return 2;
     }

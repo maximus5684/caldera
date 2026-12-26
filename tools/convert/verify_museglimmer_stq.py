@@ -1,4 +1,4 @@
-"""Verify a dense-STQ Muse Glimmer `.basalt` pack.
+"""Verify a dense-STQ Muse Glimmer `.caldera` (or `.basalt`) pack.
 
 Three-stage verification (see Dokumente/Antigravity/museglimmer_stq_implementierungsplan.md § 2.3):
 
@@ -11,7 +11,7 @@ Three-stage verification (see Dokumente/Antigravity/museglimmer_stq_implementier
   3. Re-quantization: optional and only when the pack's meta.stq references stored calibration
      artifacts; not performed by this tool (it reports `requantize: "not_requested"`).
 
-With `--base BASE.basalt`, non-STQ tensors are compared byte-for-byte with the base pack.
+With `--base BASE.caldera`, non-STQ tensors are compared byte-for-byte with the base pack.
 Needs numpy. Writes nothing.
 """
 from __future__ import annotations
@@ -406,7 +406,7 @@ def verify(pack: str | pathlib.Path, checkpoint: str | pathlib.Path | None = Non
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Verify a dense-STQ Muse Glimmer .basalt pack")
+    ap = argparse.ArgumentParser(description="Verify a dense-STQ Muse Glimmer .caldera/.basalt pack")
     ap.add_argument("--pack", required=True, type=pathlib.Path)
     ap.add_argument("--checkpoint", type=pathlib.Path, default=None, help="BF16 master directory for stage 2")
     ap.add_argument("--base", type=pathlib.Path, default=None, help="Base NVFP4 pack for unchanged-tensor check")

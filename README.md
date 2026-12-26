@@ -80,7 +80,7 @@ cmake --build build --target basalt basalt-bench basalt-device -j
 Run the server and open `http://127.0.0.1:8080`:
 
 ```sh
-./build/bin/basalt serve models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
+./build/bin/basalt serve models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera --port 8080
 ```
 
 ### Windows (AMD HIP SDK)
@@ -88,14 +88,14 @@ Run the server and open `http://127.0.0.1:8080`:
 ```powershell
 cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS=all -DBASALT_HIP_ARCHES="gfx1201;gfx1100"
 cmake --build build --target basalt basalt-bench basalt-device
-.\build\bin\basalt.exe serve models\Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
+.\build\bin\basalt.exe serve models\Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera --port 8080
 ```
 
 See [docs/building.md](docs/building.md) and [docs/running.md](docs/running.md) for full build flags, CLI options, and API usage.
 
 ## Models
 
-Pre-packed `.basalt` models are available in the **[Caldera Models Hugging Face Collection](https://huggingface.co/collections/yassinsolim/caldera-models)** (and on [@yassinsolim](https://huggingface.co/yassinsolim) / upstream `basalt-engine` packs). See [docs/model-file.md](docs/model-file.md) for how packs are built and verified.
+Pre-packed `.caldera` and `.basalt` models are available in the **[Caldera Models Hugging Face Collection](https://huggingface.co/collections/yassinsolim/caldera-models)** (and on [@yassinsolim](https://huggingface.co/yassinsolim) / upstream `basalt-engine` packs). `.caldera` is the default extension, and existing `.basalt` files remain supported with full backwards compatibility (same `BASALTMF` container format). See [docs/model-file.md](docs/model-file.md) for how packs are built and verified.
 
 | Model | Params (Active) | Recommended Pack | Min VRAM | Docs | Precision |
 | --- | --- | --- | ---: | --- | --- |
@@ -115,7 +115,7 @@ Multimodal vision and video input is supported through the OpenAI-compatible API
 
 - [Building Caldera](docs/building.md) | [Running & API](docs/running.md) | [Platforms](docs/platforms.md)
 - [Multi-GPU Benchmarks](docs/benchmarks/index.md) | [vs Radiance](docs/benchmarks/vs-radiance.md) | [vs Strata](docs/benchmarks/vs-strata.md) | [vs llama.cpp](docs/benchmarks/vs-llamacpp.md)
-- [Precision & Quality](docs/precision/index.md) | [Model Files (.basalt)](docs/model-file.md) | [About](docs/about.md)
+- [Precision & Quality](docs/precision/index.md) | [Model Files (.caldera / .basalt)](docs/model-file.md) | [About](docs/about.md)
 - [Community](docs/community.md) | [Contributing](CONTRIBUTING.md) | [Security](SECURITY.md)
 
 ## Contributing

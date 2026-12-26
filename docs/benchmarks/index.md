@@ -3,7 +3,7 @@
 All numbers below were measured on real AMD Radeon hardware with `bin/caldera-bench` (tokens/second). Columns report prompt processing at 4K and 16K (`pp4096`, `pp16384`), token generation on conversational and structured fixtures (`tg conv`, `tg struct`), and **Peak VRAM** / **Peak DRAM** where logged.
 
 ```sh
-bin/caldera-bench models/Qwen4-35B-A3B-NVFP4.basalt
+bin/caldera-bench models/Qwen4-35B-A3B-NVFP4.caldera
 ```
 
 - **[Caldera vs Radiance (ROCm)](vs-radiance.md)**: head-to-head `Qwen4-35B-A3B` prefill, decode (spec ON / OFF), Peak VRAM, and Peak DRAM across RDNA 4 (`R9700`, `RX 9070 XT`) and RDNA 3 (`RX 7800 XT`).

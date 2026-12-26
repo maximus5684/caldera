@@ -635,7 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
                                  allow_abbrev=False)
     ap.add_argument("--mock-engine", action="store_true",
                     help="run a scripted engine instead of the model, for clients and tests (no --model needed)")
-    ap.add_argument("--model", help="the .basalt model file: the engine, tokenizer, sampling and vision come from it")
+    ap.add_argument("--model", help="the .caldera (or .basalt) model file: the engine, tokenizer, sampling and vision come from it")
     ap.add_argument("--engine-bin", help=argparse.SUPPRESS)      # set by `basalt serve`
     ap.add_argument("--alias", help="the model name the API reports (default: the name stored in the model file)")
     ap.add_argument("--max-running", type=running_count, metavar="N",

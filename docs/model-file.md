@@ -1,4 +1,6 @@
-# `.basalt` model file
+# `.caldera` / `.basalt` model file
+
+`.caldera` is the default model pack extension, and existing `.basalt` files are supported with full backwards compatibility (both use the `BASALTMF` container format).
 
 One file holds everything the engine, the server and the vision sidecar load: weights, tokenizer and chat template, MTP or DSpark
 drafter, 8-bit hyper-connection copies, vision projector, and the GGUF metadata with default sampling. Flags and the expert profile are
@@ -13,7 +15,7 @@ not in it.
 ## Build a pack from a GGUF
 
 ```sh
-python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \
+python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.caldera \
     [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--name NAME]
 ```
 

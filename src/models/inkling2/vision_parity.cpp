@@ -1,7 +1,7 @@
 // src/models/inkling2/vision_parity.cpp - Inkling 2's image encoder on the real projector: per picture its plan, the CUDA
 // encoder against the CPU encoder stage by stage (--cpu), the encode time, and the rows written for an outside reference.
 //
-//   inkling2_vision_parity <model.basalt | mmproj.gguf> [--cpu] [--dump DIR] [--reps N] <image>...
+//   inkling2_vision_parity <model.caldera | model.basalt | mmproj.gguf> [--cpu] [--dump DIR] [--reps N] <image>...
 //
 // --cpu: per tap relative L2 of the CUDA encoder against the CPU encoder run with the same bf16 rounding of the product
 // inputs, and the lowest cosine of an output row. --dump: DIR/<name>.basalt.f32 (and .cpu.f32 with --cpu), the rows
@@ -68,6 +68,10 @@ std::string stem(const std::string& path) {
     return dot == std::string::npos ? s : s.substr(0, dot);
 }
 
+bool has_ext(const std::string& path, const char* ext, size_t n) {
+    return path.size() > n && path.compare(path.size() - n, n, ext) == 0;
+}
+
 bool write_f32(const std::string& path, const std::vector<float>& v) {
     std::FILE* f = std::fopen(path.c_str(), "wb");
     const bool ok = f && std::fwrite(v.data(), sizeof(float), v.size(), f) == v.size();
@@ -91,13 +95,13 @@ int main(int argc, char** argv) {
         else images.push_back(a);
     }
     if (model.empty() || images.empty()) {
-        std::fprintf(stderr, "usage: inkling2_vision_parity <model.basalt | mmproj.gguf> [--cpu] [--dump DIR] [--reps N] <image>...\n");
+        std::fprintf(stderr, "usage: inkling2_vision_parity <model.caldera | model.basalt | mmproj.gguf> [--cpu] [--dump DIR] [--reps N] <image>...\n");
         return 2;
     }
     std::string err;
     core::ModelFile file;
     core::FileRange range(model);
-    if (model.size() > 7 && model.compare(model.size() - 7, 7, ".basalt") == 0) {
+    if (has_ext(model, ".caldera", 8) || has_ext(model, ".basalt", 7)) {
         if (!file.open(model, err) || file.range("vision/mmproj").empty()) {
             std::printf("no vision/mmproj in %s %s\n", model.c_str(), err.c_str());
             return 2;

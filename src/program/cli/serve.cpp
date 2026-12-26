@@ -11,9 +11,9 @@
 
 namespace basalt::program::cli {
 
-/// `basalt serve --config FILE` or `basalt serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
+/// `basalt serve --config FILE` or `basalt serve MODEL.caldera [--python PY] [server args...]`: runs the Python server
 /// over this binary.  The server gets `--engine-bin` and the arguments with their model and config paths made absolute;
-/// a MODEL.basalt argument stands for `--model MODEL.basalt`.
+/// a MODEL.caldera (or MODEL.basalt) argument stands for `--model MODEL.caldera`.
 /// Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
     std::string python;
@@ -44,12 +44,12 @@ int serve_subcommand(int argc, char** argv) {
         else if (a == "--python") python = value();
         else if (a == "--model") { extra.insert(extra.end(), {a, absolute(value())}); have_model = true; }
         else if (a == "--config") extra.insert(extra.end(), {a, absolute(value())});
-        // only the first argument can be MODEL.basalt; a later bare word is the value of the option before it
+        // only the first argument can be MODEL.caldera / MODEL.basalt; a later bare word is the value of the option before it
         else if (i == 2 && !have_model && !a.empty() && a[0] != '-') { extra.insert(extra.end(), {"--model", absolute(a)}); have_model = true; }
         else extra.push_back(a);
     }
     if (extra.empty()) {
-        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt [--python PY] [server args...]");
+        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.caldera [--python PY] [server args...]");
         return 2;
     }
     const std::string exe = basalt::platform::module_path();

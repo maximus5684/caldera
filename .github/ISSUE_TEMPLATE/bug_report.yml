@@ -55,7 +55,7 @@ body:
     id: model_pack
     attributes:
       label: Model pack and command
-      placeholder: "e.g. Qwen4-35B-A3B-NVFP4.basalt / bin/caldera serve --config examples/config-16gb.json"
+      placeholder: "e.g. Qwen4-35B-A3B-NVFP4.caldera (or .basalt) / bin/caldera serve --config examples/config-16gb.json"
     validations:
       required: true
   - type: textarea

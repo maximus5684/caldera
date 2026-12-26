@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Official-upstream-only catalog policy:** Caldera's curated catalog only ships verified official upstream `.basalt` packs (from the Caldera Models collection or upstream Basalt releases).
+        **Official-upstream-only catalog policy:** Caldera's curated catalog only ships verified official upstream `.caldera` and `.basalt` packs (from the Caldera Models collection or upstream Basalt releases).
         If you want to run a custom or community GGUF/EXL3 checkpoint of an already-supported architecture, you can convert it locally using `tools/convert/convert.py`. See [docs/model-file.md](https://github.com/yassinsolim/caldera/blob/main/docs/model-file.md) for details.
   - type: input
     id: model_name
@@ -31,7 +31,7 @@ body:
   - type: textarea
     id: upstream_pack
     attributes:
-      label: Upstream `.basalt` or checkpoint availability
-      description: Link any official `.basalt` pack, GGUF, or safetensors checkpoint.
+      label: Upstream `.caldera` / `.basalt` or checkpoint availability
+      description: Link any official `.caldera` / `.basalt` pack, GGUF, or safetensors checkpoint.
     validations:
       required: false
