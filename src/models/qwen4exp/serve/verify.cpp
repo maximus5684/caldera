@@ -203,7 +203,7 @@ int Engine::init_verify() {
     chains_[0] = Chain{&ver, n_stages > 1 ? &stage_ver(1) : nullptr};
     if (pipe_batch_on) chains_[1] = Chain{&ver_b, &stages[0]->ver_b};
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
-    turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    turns = o.batch > 0 && (!o.kv_disk.empty() || !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
     if (turns && o.batch >= 2)
         basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
                           o.kv.c_str(), o.batch);

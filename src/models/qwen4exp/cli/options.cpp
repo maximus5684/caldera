@@ -4,6 +4,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/rope_flags.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
@@ -144,6 +145,32 @@ std::optional<int> validate_kv_streaming(const Options& o) {
     return std::nullopt;
 }
 
+const char* kv_disk_error(const Options& o, bool split_mode) {
+    if (o.kv_disk.empty()) return nullptr;
+    if (o.kv != "int8") return "--kv-disk requires --kv int8";
+    if (o.kv_resident <= 0) return "--kv-disk requires an explicit positive --kv-resident value (minimum 20480)";
+    if (o.kv_resident < basalt::core::qsa_kv_resident_min())
+        return "--kv-disk requires --kv-resident >= 20480";
+    if (o.max_context <= std::max(o.kv_resident, basalt::core::qsa_kv_resident_min()))
+        return "--kv-disk requires --max-context > --kv-resident (minimum 20480)";
+    if (o.max_running > 1 || o.batch > 1)
+        return "--kv-disk currently supports only a single active conversation (--max-running 1)";
+    if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0)
+        return "--kv-disk does not support conversation parking/restoration (--conversation-cache-mib / --conversation-cache-disk-mib)";
+    if (split_mode || o.diag_gpu_same) return "--kv-disk does not support --gpu-mode split";
+    if (o.gpus.mode == basalt::program::GpuMode::Peer && o.gpus.cards.size() > 1)
+        return "--kv-disk does not support multi-GPU --gpu-mode peer";
+    return nullptr;
+}
+
+std::optional<int> validate_kv_disk(const Options& o, bool split_mode) {
+    if (const char* reason = kv_disk_error(o, split_mode)) {
+        basalt::log::error("basalt generate", "%s", reason);
+        return 2;
+    }
+    return std::nullopt;
+}
+
 bool normalize_speculation_options(Options& o) {
     // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
     // is a one-token window through the verify path.
@@ -159,8 +186,9 @@ bool normalize_speculation_options(Options& o) {
     // --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        // MTP draft_from rejects T > kVerifySegMaxT (8); wider solo windows require a non-MTP drafter.
-        o.spec = std::min(o.spec + 2, o.mtp.empty() ? 32 : 8);
+        // MTP draft_from rejects T > kVerifySegMaxT (8), and --kv-disk caps windows at kKvDiskMaxWindowBlocks (8);
+        // wider solo windows require a non-MTP drafter without --kv-disk.
+        o.spec = std::min(o.spec + 2, (!o.mtp.empty() || !o.kv_disk.empty()) ? 8 : 32);
     }
     if (!o.mtp.empty() && o.spec > 8) o.spec = 8;   // kVerifySegMaxT
     return no_spec;
